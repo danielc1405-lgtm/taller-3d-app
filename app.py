@@ -574,37 +574,51 @@ with tab_mat:
     st.subheader("🧵 Mis Filamentos e Insumos")
 
     with st.expander("➕ Registrar Compra de Material Nuevo"):
+        tipo_mat = st.radio("¿Qué compraste?", ["Filamento", "Insumo"], horizontal=True)
+
         with st.form("form_nuevo_material", clear_on_submit=True):
-            tipo_mat = st.radio("¿Qué compraste?", ["Filamento", "Insumo"], horizontal=True)
-            nombre_mat = st.text_input("Nombre / Color (ej. PLA Blanco, Aros Llavero, Imanes 6x2)")
+            nombre_mat = st.text_input("Nombre / Marca (ej. PLA+ Conjure, Aros Llavero, Switches)")
 
             cm1, cm2 = st.columns(2)
             with cm1:
                 cant_mat = st.number_input(
                     "Cantidad (gramos si es rollo, o piezas si es insumo)",
                     min_value=1.0,
-                    value=1000.0,
+                    value=1000.0 if tipo_mat == "Filamento" else 50.0,
                     step=10.0
                 )
             with cm2:
-                costo_mat = st.number_input("¿Cuánto costó todo el rollo/paquete? ($ MXN)", min_value=1.0, value=340.0, step=10.0)
+                costo_mat = st.number_input("¿Cuánto costó todo el rollo/paquete? ($ MXN)", min_value=1.0, value=300.0, step=10.0)
+
+            cf1, cf2 = st.columns([2, 1])
+            with cf1:
+                foto_mat = st.file_uploader("📸 Foto del material (opcional)", type=["jpg", "jpeg", "png", "webp"])
+            with cf2:
+                if tipo_mat == "Filamento":
+                    color_mat = st.color_picker("🎨 Color del filamento", value="#00B894")
+                else:
+                    color_mat = None
 
             if st.form_submit_button("💾 Agregar al Inventario"):
                 if not nombre_mat.strip():
                     st.error("Ponle nombre al material.")
                 else:
-                    unidad_str = "g" if tipo_mat == "Filamento" else "pza"
-                    costo_u = round(costo_mat / cant_mat, 4)
-                    supabase.table("inventario").insert({
-                        "tipo": tipo_mat,
-                        "nombre": nombre_mat.strip(),
-                        "unidad": unidad_str,
-                        "cantidad_inicial": cant_mat,
-                        "cantidad_actual": cant_mat,
-                        "costo_compra": costo_mat,
-                        "costo_unitario": costo_u,
-                        "activo": True
-                    }).execute()
+                    with st.spinner("Guardando material..."):
+                        url_foto_mat = subir_imagen_supabase(foto_mat) if foto_mat else None
+                        unidad_str = "g" if tipo_mat == "Filamento" else "pza"
+                        costo_u = round(costo_mat / cant_mat, 4)
+                        supabase.table("inventario").insert({
+                            "tipo": tipo_mat,
+                            "nombre": nombre_mat.strip(),
+                            "unidad": unidad_str,
+                            "cantidad_inicial": cant_mat,
+                            "cantidad_actual": cant_mat,
+                            "costo_compra": costo_mat,
+                            "costo_unitario": costo_u,
+                            "imagen_url": url_foto_mat,
+                            "color_hex": color_mat,
+                            "activo": True
+                        }).execute()
                     st.success(f"✅ Agregado: {nombre_mat} (${costo_u:.2f}/{unidad_str})")
                     st.rerun()
 
@@ -621,14 +635,39 @@ with tab_mat:
             icono = "🧵" if item["tipo"] == "Filamento" else "📎"
 
             with st.container(border=True):
-                ci1, ci2 = st.columns([3, 1])
-                with ci1:
-                    st.markdown(f"**{icono} {item['nombre']}**")
+                ci_img, ci_info, ci_btn = st.columns([1, 3, 1])
+
+                with ci_img:
+                    if item.get("imagen_url"):
+                        st.image(item["imagen_url"], use_container_width=True)
+                    elif item.get("color_hex"):
+                        st.markdown(
+                            f"<div style='width:100%;height:70px;background-color:{item['color_hex']};"
+                            f"border-radius:10px;border:2px solid #CBD5E1;'></div>",
+                            unsafe_allow_html=True
+                        )
+                    else:
+                        st.markdown(
+                            f"<div style='width:100%;height:70px;background-color:#262730;"
+                            f"border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:28px;'>{icono}</div>",
+                            unsafe_allow_html=True
+                        )
+
+                with ci_info:
+                    badge_color = ""
+                    if item.get("color_hex"):
+                        badge_color = (
+                            f" <span style='display:inline-block;width:14px;height:14px;"
+                            f"background-color:{item['color_hex']};border-radius:50%;"
+                            f"border:1px solid #FFF;vertical-align:middle;margin-left:6px;'></span>"
+                        )
+                    st.markdown(f"**{icono} {item['nombre']}**{badge_color}", unsafe_allow_html=True)
                     st.caption(f"Costo: **${float(item['costo_unitario']):.2f} / {item['unidad']}** (Costó ${float(item['costo_compra']):.0f})")
                     st.progress(porcentaje, text=f"Quedan {actual:.0f} {item['unidad']} de {inicial:.0f} {item['unidad']} ({porcentaje*100:.0f}%)")
                     if porcentaje <= 0.15:
                         st.warning("⚠️ ¡Ya queda poquito! Hay que pedir más.")
-                with ci2:
+
+                with ci_btn:
                     if st.button("🗑️ Se acabó", key=f"arch_inv_{item['id']}"):
                         supabase.table("inventario").update({"activo": False}).eq("id", item["id"]).execute()
                         st.rerun()
