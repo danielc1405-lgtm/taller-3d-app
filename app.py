@@ -10,8 +10,8 @@ from PIL import Image
 # CONFIGURACIÓN DE PÁGINA Y ESTILOS MÓVIL
 # ==========================================
 st.set_page_config(
-    page_title="Mi Taller 3D",
-    page_icon="🚀",
+    page_title="3 Diego",
+    page_icon="🦆",
     layout="centered",
     initial_sidebar_state="collapsed"
 )
@@ -730,3 +730,31 @@ with tab_mat:
                     if st.button("🗑️ Se acabó", key=f"arch_inv_{item['id']}"):
                         supabase.table("inventario").update({"activo": False}).eq("id", item["id"]).execute()
                         st.rerun()
+
+                # Ajuste manual de inventario (Agregar o Quitar)
+                with st.expander("✏️ Ajustar cantidad"):
+                    paso_ajuste = 10.0 if item["tipo"] == "Filamento" else 1.0
+                    cant_ajuste = st.number_input(
+                        f"Cantidad a agregar o quitar ({item['unidad']}):",
+                        min_value=1.0,
+                        value=paso_ajuste,
+                        step=paso_ajuste,
+                        key=f"num_aj_{item['id']}"
+                    )
+                    ca1, ca2 = st.columns(2)
+                    with ca1:
+                        if st.button("➕ Agregar", key=f"add_inv_{item['id']}"):
+                            nueva_cant = actual + cant_ajuste
+                            nuevo_inicial = max(inicial, nueva_cant)
+                            supabase.table("inventario").update({
+                                "cantidad_actual": nueva_cant,
+                                "cantidad_inicial": nuevo_inicial
+                            }).eq("id", item["id"]).execute()
+                            st.rerun()
+                    with ca2:
+                        if st.button("➖ Quitar", key=f"sub_inv_{item['id']}"):
+                            nueva_cant = max(0.0, actual - cant_ajuste)
+                            supabase.table("inventario").update({
+                                "cantidad_actual": nueva_cant
+                            }).eq("id", item["id"]).execute()
+                            st.rerun()
