@@ -18,7 +18,6 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-    /* Botones grandes y amigables para dedos en iPhone/Android */
     .stButton > button {
         width: 100%;
         border-radius: 12px;
@@ -26,15 +25,11 @@ st.markdown("""
         font-weight: 700;
         font-size: 16px;
     }
-    /* Tarjetas métricas */
     div[data-testid="metric-container"] {
-        background-color: #FFFFFF;
-        border: 1px solid #E2E8F0;
+        border: 1px solid rgba(128, 128, 128, 0.25);
         padding: 12px 16px;
         border-radius: 14px;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.04);
     }
-    /* Ajuste de pestañas */
     .stTabs [data-baseweb="tab-list"] {
         gap: 6px;
     }
@@ -57,7 +52,7 @@ def init_supabase() -> Client:
 
 try:
     supabase = init_supabase()
-except Exception as e:
+except Exception:
     st.error("⚠️ Faltan las credenciales de Supabase en Streamlit Secrets (`SUPABASE_URL` y `SUPABASE_KEY`).")
     st.stop()
 
@@ -67,13 +62,17 @@ except Exception as e:
 def get_config():
     res = supabase.table("configuracion").select("*").eq("id", 1).execute()
     if res.data:
-        return res.data[0]
+        cfg = res.data[0]
+        if cfg.get("porcentaje_ahorro") is None:
+            cfg["porcentaje_ahorro"] = 30.0
+        return cfg
     return {
         "tarifa_luz_kwh": 3.20,
         "watts_impresora": 120.0,
         "desgaste_hora": 2.50,
         "porcentaje_merma": 10.0,
         "multiplicador_precio": 2.50,
+        "porcentaje_ahorro": 30.0,
         "pin_papa": "1234"
     }
 
@@ -94,7 +93,6 @@ def get_pedidos():
 def subir_imagen_supabase(uploaded_file) -> str:
     if uploaded_file is None:
         return None
-    # Comprimir imagen para carga instantánea en iPhone/Android
     img = Image.open(uploaded_file)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
@@ -109,11 +107,10 @@ def subir_imagen_supabase(uploaded_file) -> str:
         file=byte_im,
         file_options={"content-type": "image/jpeg"}
     )
-    public_url = supabase.storage.from_("catalogo_fotos").get_public_url(file_name)
-    return public_url
+    return supabase.storage.from_("catalogo_fotos").get_public_url(file_name)
 
 def descontar_inventario_pedido(pedido):
-    """Descuenta gramos de filamento y piezas de insumo cuando un pedido pasa a Imprimiendo/Listo/Entregado."""
+    """Descuenta gramos de filamento y todos los accesorios cuando un pedido avanza."""
     if pedido.get("inventario_descontado"):
         return
     cat_id = pedido.get("catalogo_id")
@@ -125,7 +122,7 @@ def descontar_inventario_pedido(pedido):
     cat_res = supabase.table("catalogo").select("*").eq("id", cat_id).execute().data
     if cat_res:
         modelo = cat_res[0]
-        # Descontar filamento
+        # 1. Descontar filamento
         if modelo.get("filamento_id"):
             fil_res = supabase.table("inventario").select("*").eq("id", modelo["filamento_id"]).execute().data
             if fil_res:
@@ -134,8 +131,21 @@ def descontar_inventario_pedido(pedido):
                 nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
                 supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
 
-        # Descontar insumo
-        if modelo.get("insumo_id") and float(modelo.get("cantidad_insumo", 0)) > 0:
+        # 2. Descontar múltiples insumos (nuevo formato JSONB)
+        insumos_lista = modelo.get("insumos_json") or []
+        if insumos_lista:
+            for ins_item in insumos_lista:
+                ins_id = ins_item.get("id")
+                cant_por_pieza = float(ins_item.get("cantidad", 0))
+                if ins_id and cant_por_pieza > 0:
+                    ins_res = supabase.table("inventario").select("*").eq("id", ins_id).execute().data
+                    if ins_res:
+                        ins = ins_res[0]
+                        pzas_usar = cant_por_pieza * cantidad_pedida
+                        nueva_cant_ins = max(0.0, float(ins["cantidad_actual"]) - pzas_usar)
+                        supabase.table("inventario").update({"cantidad_actual": nueva_cant_ins}).eq("id", ins["id"]).execute()
+        # Compatibilidad con modelos anteriores de 1 solo insumo
+        elif modelo.get("insumo_id") and float(modelo.get("cantidad_insumo", 0)) > 0:
             ins_res = supabase.table("inventario").select("*").eq("id", modelo["insumo_id"]).execute().data
             if ins_res:
                 ins = ins_res[0]
@@ -156,7 +166,6 @@ st.caption("Control de costos, catálogo y ventas")
 
 config = get_config()
 
-# Navegación principal por pestañas
 tab_calc, tab_cat, tab_ped, tab_dinero, tab_mat = st.tabs([
     "🧮 Cotizar",
     "🖼️ Catálogo",
@@ -171,10 +180,15 @@ tab_calc, tab_cat, tab_ped, tab_dinero, tab_mat = st.tabs([
 with tab_calc:
     st.subheader("¿Cuánto me cuesta hacerlo?")
 
+    nombre_articulo_calc = st.text_input(
+        "🏷️ Nombre del artículo:",
+        placeholder="Ej. Clicker, Llavero Ajolote, Dragón Articulado..."
+    )
+
     filamentos = get_inventario(tipo="Filamento")
     insumos = get_inventario(tipo="Insumo")
 
-    # 1. Selección de Filamento (de inventario o manual)
+    # 1. Selección de Filamento
     opciones_fil = {"✍️ Escribir precio de rollo manual": None}
     for f in filamentos:
         etiqueta = f"🧵 {f['nombre']} (${float(f['costo_unitario']):.2f}/g | Quedan {float(f['cantidad_actual']):.0f}g)"
@@ -206,31 +220,54 @@ with tab_calc:
 
     horas_totales = horas_imp + (minutos_imp / 60.0)
 
-    # 2. Insumos Extra (Aros, imanes, etc.)
+    # 2. Múltiples Insumos Extra (Aros, interruptores, imanes, etc.)
     st.markdown("---")
-    opciones_ins = {"Ninguno / Solo ingreso manual": None}
+    opciones_ins = {}
     for i in insumos:
         etiqueta_i = f"📎 {i['nombre']} (${float(i['costo_unitario']):.2f} c/u | Quedan {float(i['cantidad_actual']):.0f})"
         opciones_ins[etiqueta_i] = i
 
-    col_i1, col_i2 = st.columns([2, 1])
-    with col_i1:
-        sel_ins_label = st.selectbox("2️⃣ ¿Lleva algún accesorio extra?", list(opciones_ins.keys()))
-        ins_seleccionado = opciones_ins[sel_ins_label]
-    with col_i2:
-        if ins_seleccionado:
-            cant_insumo = st.number_input("¿Cuántos lleva?", min_value=1, value=1, step=1)
-            costo_extra_manual = 0.0
-        else:
-            cant_insumo = 0
-            costo_extra_manual = st.number_input("Extra manual ($)", min_value=0.0, value=0.0, step=1.0)
+    seleccion_insumos_labels = st.multiselect(
+        "2️⃣ ¿Qué accesorios extra lleva? (Puedes elegir varios):",
+        options=list(opciones_ins.keys()),
+        placeholder="Selecciona aros, interruptores, imanes..."
+    )
+
+    insumos_elegidos_json = []
+    costo_insumos_inv = 0.0
+
+    if seleccion_insumos_labels:
+        for lbl_ins in seleccion_insumos_labels:
+            obj_ins = opciones_ins[lbl_ins]
+            ci_1, ci_2 = st.columns([3, 1])
+            with ci_1:
+                st.markdown(f"**{obj_ins['nombre']}** (`${float(obj_ins['costo_unitario']):.2f} c/u`)")
+            with ci_2:
+                cant_i = st.number_input(
+                    "Cantidad",
+                    min_value=1,
+                    value=1,
+                    step=1,
+                    key=f"cant_ins_{obj_ins['id']}",
+                    label_visibility="collapsed"
+                )
+            subtotal_i = cant_i * float(obj_ins["costo_unitario"])
+            costo_insumos_inv += subtotal_i
+            insumos_elegidos_json.append({
+                "id": obj_ins["id"],
+                "nombre": obj_ins["nombre"],
+                "cantidad": cant_i,
+                "costo_unitario": float(obj_ins["costo_unitario"])
+            })
+
+    costo_extra_manual = st.number_input("Otro gasto extra manual ($ MXN, ej. bolsita o pegamento)", min_value=0.0, value=0.0, step=1.0)
+    costo_insumos = costo_insumos_inv + costo_extra_manual
 
     # Cálculos Financieros Reales
     costo_filamento = gramos_pieza * costo_gramo
     kw_impresora = float(config["watts_impresora"]) / 1000.0
     costo_luz = kw_impresora * horas_totales * float(config["tarifa_luz_kwh"])
     costo_desgaste = horas_totales * float(config["desgaste_hora"])
-    costo_insumos = (cant_insumo * float(ins_seleccionado["costo_unitario"])) if ins_seleccionado else costo_extra_manual
 
     subtotal_operativo = costo_filamento + costo_luz + costo_desgaste
     costo_merma = subtotal_operativo * (float(config["porcentaje_merma"]) / 100.0)
@@ -241,7 +278,7 @@ with tab_calc:
     m1, m2, m3 = st.columns(3)
     m1.metric("🧵 Filamento", f"${costo_filamento:.2f}")
     m2.metric("⚡ Luz + Máquina", f"${(costo_luz + costo_desgaste):.2f}", help=f"Luz CFE: ${costo_luz:.2f} | Desgaste: ${costo_desgaste:.2f}")
-    m3.metric("⚠️ Merma + Extras", f"${(costo_merma + costo_insumos):.2f}", help=f"Merma ({config['porcentaje_merma']}%): ${costo_merma:.2f} | Extras: ${costo_insumos:.2f}")
+    m3.metric("⚠️ Merma + Extras", f"${(costo_merma + costo_insumos):.2f}", help=f"Merma ({config['porcentaje_merma']}%): ${costo_merma:.2f} | Accesorios: ${costo_insumos:.2f}")
 
     st.error(f"🛑 **COSTO REAL DE FABRICACIÓN: ${costo_real_total:.2f} MXN**")
 
@@ -262,18 +299,27 @@ with tab_calc:
     )
 
     utilidad_neta = round(precio_elegido - costo_real_total, 2)
+    pct_ahorro_cfg = float(config.get("porcentaje_ahorro", 30.0))
+    ahorro_pieza = round(max(0.0, utilidad_neta * (pct_ahorro_cfg / 100.0)), 2)
+    libre_pieza = round(max(0.0, utilidad_neta - ahorro_pieza), 2)
 
     if utilidad_neta <= 0:
         st.warning(f"😬 Cuidado: Si lo vendes en **${precio_elegido:.0f}**, pierdes dinero (**${utilidad_neta:.2f}**).")
     elif utilidad_neta < costo_real_total * 0.5:
-        st.warning(f"🟡 Ganancia baja: Te quedan **${utilidad_neta:.2f} MXN** libres por pieza.")
+        st.warning(f"🟡 Ganancia baja: Te quedan **${utilidad_neta:.2f} MXN** (🐷 Ahorro: ${ahorro_pieza:.2f} | 🎉 Libre: ${libre_pieza:.2f}).")
     else:
-        st.success(f"🎉 **¡Excelente! Si lo vendes en ${precio_elegido:.0f}, te ganas ${utilidad_neta:.2f} MXN libres.**")
+        st.success(
+            f"🎉 **¡Excelente! Ganancia total: ${utilidad_neta:.2f} MXN**\n\n"
+            f"🐷 **Ahorro ({pct_ahorro_cfg:.0f}%):** ${ahorro_pieza:.2f}  |  💵 **Libre para gastar:** ${libre_pieza:.2f}"
+        )
 
     # Guardar directamente al Catálogo
     with st.expander("📸 Guardar esta figura en Mi Catálogo"):
         with st.form("form_guardar_catalogo", clear_on_submit=True):
-            nombre_modelo = st.text_input("Nombre de la figura (ej. Llavero Ajolote, Dragón Articulado)")
+            nombre_modelo = st.text_input(
+                "Nombre de la figura:",
+                value=nombre_articulo_calc
+            )
             foto_modelo = st.file_uploader("Toma una foto o súbela de tu galería", type=["jpg", "jpeg", "png", "webp"])
             submitted_cat = st.form_submit_button("💾 Guardar en Catálogo")
 
@@ -289,8 +335,7 @@ with tab_calc:
                             "filamento_id": fil_seleccionado["id"] if fil_seleccionado else None,
                             "gramos": gramos_pieza,
                             "horas_impresion": round(horas_totales, 2),
-                            "insumo_id": ins_seleccionado["id"] if ins_seleccionado else None,
-                            "cantidad_insumo": cant_insumo,
+                            "insumos_json": insumos_elegidos_json,
                             "costo_extra_manual": costo_extra_manual,
                             "costo_total": costo_real_total,
                             "precio_venta": precio_elegido,
@@ -323,7 +368,7 @@ with tab_cat:
                             if item.get("imagen_url"):
                                 st.image(item["imagen_url"], use_container_width=True)
                             else:
-                                st.markdown("<div style='height:140px;background:#E2E8F0;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:40px;'>🧊</div>", unsafe_allow_html=True)
+                                st.markdown("<div style='height:140px;background:#262730;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:40px;'>🧊</div>", unsafe_allow_html=True)
 
                             st.markdown(f"**{item['nombre']}**")
                             st.markdown(f"🏷️ Venta: **${float(item['precio_venta']):.0f}** | 💵 Ganas: **${float(item['utilidad']):.0f}**")
@@ -446,7 +491,7 @@ with tab_ped:
                 c_top1, c_top2 = st.columns([2, 1])
                 with c_top1:
                     st.markdown(f"### 👤 {p['cliente']}")
-                    notas_txt = f" ({p['color_notas']})" if p.get('color_notas') else ""
+                    notas_txt = f" ({p['color_notas']})" if p.get("color_notas") else ""
                     st.markdown(f"**{p['cantidad']}x {p['modelo_nombre']}**{notas_txt}")
                 with c_top2:
                     st.markdown(f"**{iconos_estatus.get(p['estatus'], p['estatus'])}**")
@@ -455,7 +500,6 @@ with tab_ped:
                     else:
                         st.error(f"Debe: ${deuda:.0f}")
 
-                # Cambiar estatus rápido
                 idx_actual = lista_estados.index(p["estatus"]) if p["estatus"] in lista_estados else 0
                 nuevo_est = st.selectbox(
                     "Cambiar avance:",
@@ -467,10 +511,9 @@ with tab_ped:
                     supabase.table("pedidos").update({"estatus": nuevo_est}).eq("id", p["id"]).execute()
                     if nuevo_est in ["Imprimiendo", "Listo", "Entregado"] and not p.get("inventario_descontado"):
                         descontar_inventario_pedido(p)
-                        st.toast("📉 Se descontó el material del inventario")
+                        st.toast("📉 Se descontó el material y accesorios del inventario")
                     st.rerun()
 
-                # Botones de cobro rápido si aún debe
                 if deuda > 0:
                     if st.button(f"💵 Marcar liquidado (+${deuda:.0f})", key=f"pay_{p['id']}"):
                         supabase.table("pedidos").update({
@@ -480,7 +523,7 @@ with tab_ped:
                         st.rerun()
 
 # ==========================================
-# PESTAÑA 4: MI DINERO, DEUDORES Y ZONA PAPÁ
+# PESTAÑA 4: MI DINERO, AHORRO Y ZONA PAPÁ
 # ==========================================
 with tab_dinero:
     st.subheader("💰 Mi Alcancía y Cuentas")
@@ -489,17 +532,23 @@ with tab_dinero:
     total_cobrado = sum(float(p["monto_pagado"]) for p in todos_pedidos)
     total_por_cobrar = sum(max(0.0, float(p["precio_total_pedido"]) - float(p["monto_pagado"])) for p in todos_pedidos)
 
-    # Fondo de reposición (costo real de pedidos ya cobrados o entregados)
     costo_pedidos_pagados = sum(
         min(float(p["monto_pagado"]), float(p["costo_total_pedido"]))
         for p in todos_pedidos
     )
-    ganancia_libre = max(0.0, total_cobrado - costo_pedidos_pagados)
+    ganancia_neta_total = max(0.0, total_cobrado - costo_pedidos_pagados)
 
-    d1, d2, d3 = st.columns(3)
-    d1.metric("🏦 Dinero Cobrado", f"${total_cobrado:.0f}")
-    d2.metric("🔄 Fondo Material/Luz", f"${costo_pedidos_pagados:.0f}", help="Guarda este dinero para comprar más rollos, luz y repuestos")
-    d3.metric("🎉 Mi Ganancia Libre", f"${ganancia_libre:.0f}", help="¡Esto es lo que te ganaste limpio!")
+    pct_ahorro = float(config.get("porcentaje_ahorro", 30.0))
+    fondo_ahorro = ganancia_neta_total * (pct_ahorro / 100.0)
+    dinero_libre = ganancia_neta_total - fondo_ahorro
+
+    row1_c1, row1_c2 = st.columns(2)
+    row1_c1.metric("🏦 Total Cobrado", f"${total_cobrado:.0f}")
+    row1_c2.metric("🔄 Fondo Material/Luz", f"${costo_pedidos_pagados:.0f}", help="Dinero para reponer rollos, accesorios, luz y máquina")
+
+    row2_c1, row2_c2 = st.columns(2)
+    row2_c1.metric(f"🐷 Mi Ahorro ({pct_ahorro:.0f}%)", f"${fondo_ahorro:.0f}", help="Ahorro para metas grandes")
+    row2_c2.metric("🎉 Libre para Gastar", f"${dinero_libre:.0f}", help="¡Lo que puedes usar libremente!")
 
     st.markdown("---")
     st.markdown(f"### 📒 ¿Quién me debe dinero? (Total: **${total_por_cobrar:.0f} MXN**)")
@@ -522,8 +571,7 @@ with tab_dinero:
                     st.rerun()
 
     st.markdown("---")
-    # ZONA DE PAPÁ PROTEGIDA CON PIN
-    with st.expander("⚙️ Zona de Papá (Tarifas, Desgaste y Respaldo)"):
+    with st.expander("⚙️ Zona de Papá (Tarifas, Ahorro y Respaldo)"):
         pin_ingresado = st.text_input("Ingresa el PIN de Administrador:", type="password")
         if pin_ingresado == str(config["pin_papa"]):
             st.success("Acceso concedido")
@@ -533,6 +581,7 @@ with tab_dinero:
                     new_luz = st.number_input("Tarifa Luz CFE ($/kWh)", value=float(config["tarifa_luz_kwh"]), step=0.10)
                     new_watts = st.number_input("Consumo Impresora (Watts)", value=float(config["watts_impresora"]), step=10.0)
                     new_desgaste = st.number_input("Desgaste Impresora ($/hora)", value=float(config["desgaste_hora"]), step=0.50)
+                    new_ahorro = st.number_input("Porcentaje de Ahorro (%)", min_value=0.0, max_value=100.0, value=float(config.get("porcentaje_ahorro", 30.0)), step=5.0)
                 with c_cfg2:
                     new_merma = st.number_input("Porcentaje Merma/Fallas (%)", value=float(config["porcentaje_merma"]), step=1.0)
                     new_mult = st.number_input("Multiplicador Precio Sugerido", value=float(config["multiplicador_precio"]), step=0.10)
@@ -545,12 +594,12 @@ with tab_dinero:
                         "desgaste_hora": new_desgaste,
                         "porcentaje_merma": new_merma,
                         "multiplicador_precio": new_mult,
+                        "porcentaje_ahorro": new_ahorro,
                         "pin_papa": new_pin
                     }).eq("id", 1).execute()
                     st.success("Configuración actualizada.")
                     st.rerun()
 
-            # Exportar respaldo completo a Excel
             st.markdown("#### 📥 Descargar Respaldo en Excel")
             buffer_excel = io.BytesIO()
             with pd.ExcelWriter(buffer_excel, engine="openpyxl") as writer:
