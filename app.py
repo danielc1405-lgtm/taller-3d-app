@@ -161,7 +161,7 @@ def redondear_cinco(valor):
 # ==========================================
 # ENCABEZADO PRINCIPAL
 # ==========================================
-st.title("🚀 Mi Taller 3D")
+st.title("🦆 3 Diego")
 st.caption("Control de costos, catálogo y ventas")
 
 config = get_config()
