@@ -1,0 +1,633 @@
+import streamlit as st
+from supabase import create_client, Client
+import pandas as pd
+import io
+import uuid
+import math
+from PIL import Image
+
+# ==========================================
+# CONFIGURACIÓN DE PÁGINA Y ESTILOS MÓVIL
+# ==========================================
+st.set_page_config(
+    page_title="Mi Taller 3D",
+    page_icon="🚀",
+    layout="centered",
+    initial_sidebar_state="collapsed"
+)
+
+st.markdown("""
+<style>
+    /* Botones grandes y amigables para dedos en iPhone/Android */
+    .stButton > button {
+        width: 100%;
+        border-radius: 12px;
+        height: 3em;
+        font-weight: 700;
+        font-size: 16px;
+    }
+    /* Tarjetas métricas */
+    div[data-testid="metric-container"] {
+        background-color: #FFFFFF;
+        border: 1px solid #E2E8F0;
+        padding: 12px 16px;
+        border-radius: 14px;
+        box-shadow: 0 2px 6px rgba(0,0,0,0.04);
+    }
+    /* Ajuste de pestañas */
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 6px;
+    }
+    .stTabs [data-baseweb="tab"] {
+        border-radius: 10px 10px 0px 0px;
+        padding: 10px 14px;
+        font-weight: 600;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# ==========================================
+# CONEXIÓN A SUPABASE
+# ==========================================
+@st.cache_resource
+def init_supabase() -> Client:
+    url = st.secrets["SUPABASE_URL"]
+    key = st.secrets["SUPABASE_KEY"]
+    return create_client(url, key)
+
+try:
+    supabase = init_supabase()
+except Exception as e:
+    st.error("⚠️ Faltan las credenciales de Supabase en Streamlit Secrets (`SUPABASE_URL` y `SUPABASE_KEY`).")
+    st.stop()
+
+# ==========================================
+# FUNCIONES DE DATOS
+# ==========================================
+def get_config():
+    res = supabase.table("configuracion").select("*").eq("id", 1).execute()
+    if res.data:
+        return res.data[0]
+    return {
+        "tarifa_luz_kwh": 3.20,
+        "watts_impresora": 120.0,
+        "desgaste_hora": 2.50,
+        "porcentaje_merma": 10.0,
+        "multiplicador_precio": 2.50,
+        "pin_papa": "1234"
+    }
+
+def get_inventario(tipo=None, solo_activos=True):
+    query = supabase.table("inventario").select("*").order("created_at", desc=True)
+    if tipo:
+        query = query.eq("tipo", tipo)
+    if solo_activos:
+        query = query.eq("activo", True)
+    return query.execute().data
+
+def get_catalogo():
+    return supabase.table("catalogo").select("*").order("created_at", desc=True).execute().data
+
+def get_pedidos():
+    return supabase.table("pedidos").select("*").order("created_at", desc=True).execute().data
+
+def subir_imagen_supabase(uploaded_file) -> str:
+    if uploaded_file is None:
+        return None
+    # Comprimir imagen para carga instantánea en iPhone/Android
+    img = Image.open(uploaded_file)
+    if img.mode in ("RGBA", "P"):
+        img = img.convert("RGB")
+    img.thumbnail((800, 800))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=82)
+    byte_im = buf.getvalue()
+
+    file_name = f"modelo_{uuid.uuid4().hex}.jpg"
+    supabase.storage.from_("catalogo_fotos").upload(
+        path=file_name,
+        file=byte_im,
+        file_options={"content-type": "image/jpeg"}
+    )
+    public_url = supabase.storage.from_("catalogo_fotos").get_public_url(file_name)
+    return public_url
+
+def descontar_inventario_pedido(pedido):
+    """Descuenta gramos de filamento y piezas de insumo cuando un pedido pasa a Imprimiendo/Listo/Entregado."""
+    if pedido.get("inventario_descontado"):
+        return
+    cat_id = pedido.get("catalogo_id")
+    cantidad_pedida = int(pedido.get("cantidad", 1))
+    if not cat_id:
+        supabase.table("pedidos").update({"inventario_descontado": True}).eq("id", pedido["id"]).execute()
+        return
+
+    cat_res = supabase.table("catalogo").select("*").eq("id", cat_id).execute().data
+    if cat_res:
+        modelo = cat_res[0]
+        # Descontar filamento
+        if modelo.get("filamento_id"):
+            fil_res = supabase.table("inventario").select("*").eq("id", modelo["filamento_id"]).execute().data
+            if fil_res:
+                fil = fil_res[0]
+                gramos_usar = float(modelo["gramos"]) * cantidad_pedida
+                nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
+                supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
+
+        # Descontar insumo
+        if modelo.get("insumo_id") and float(modelo.get("cantidad_insumo", 0)) > 0:
+            ins_res = supabase.table("inventario").select("*").eq("id", modelo["insumo_id"]).execute().data
+            if ins_res:
+                ins = ins_res[0]
+                pzas_usar = float(modelo["cantidad_insumo"]) * cantidad_pedida
+                nueva_cant_ins = max(0.0, float(ins["cantidad_actual"]) - pzas_usar)
+                supabase.table("inventario").update({"cantidad_actual": nueva_cant_ins}).eq("id", ins["id"]).execute()
+
+    supabase.table("pedidos").update({"inventario_descontado": True}).eq("id", pedido["id"]).execute()
+
+def redondear_cinco(valor):
+    return float(math.ceil(valor / 5.0) * 5)
+
+# ==========================================
+# ENCABEZADO PRINCIPAL
+# ==========================================
+st.title("🚀 Mi Taller 3D")
+st.caption("Control de costos, catálogo y ventas")
+
+config = get_config()
+
+# Navegación principal por pestañas
+tab_calc, tab_cat, tab_ped, tab_dinero, tab_mat = st.tabs([
+    "🧮 Cotizar",
+    "🖼️ Catálogo",
+    "📦 Pedidos",
+    "💰 Mi Dinero",
+    "🧵 Materiales"
+])
+
+# ==========================================
+# PESTAÑA 1: CALCULADORA DE COSTOS Y PRECIO
+# ==========================================
+with tab_calc:
+    st.subheader("¿Cuánto me cuesta hacerlo?")
+
+    filamentos = get_inventario(tipo="Filamento")
+    insumos = get_inventario(tipo="Insumo")
+
+    # 1. Selección de Filamento (de inventario o manual)
+    opciones_fil = {"✍️ Escribir precio de rollo manual": None}
+    for f in filamentos:
+        etiqueta = f"🧵 {f['nombre']} (${float(f['costo_unitario']):.2f}/g | Quedan {float(f['cantidad_actual']):.0f}g)"
+        opciones_fil[etiqueta] = f
+
+    sel_fil_label = st.selectbox("1️⃣ Elige tu filamento:", list(opciones_fil.keys()))
+    fil_seleccionado = opciones_fil[sel_fil_label]
+
+    col_f1, col_f2 = st.columns(2)
+    with col_f1:
+        if fil_seleccionado:
+            precio_rollo = float(fil_seleccionado["costo_compra"])
+            peso_rollo = float(fil_seleccionado["cantidad_inicial"])
+            costo_gramo = float(fil_seleccionado["costo_unitario"])
+            st.info(f"Rollo de **${precio_rollo:.0f}** ({peso_rollo:.0f}g)\n\nCosto: **${costo_gramo:.2f} / gramo**")
+        else:
+            precio_rollo = st.number_input("Precio del rollo ($ MXN)", min_value=50.0, value=350.0, step=10.0)
+            peso_rollo = st.number_input("Peso del rollo (gramos)", min_value=100.0, value=1000.0, step=100.0)
+            costo_gramo = precio_rollo / peso_rollo if peso_rollo > 0 else 0.35
+
+    with col_f2:
+        gramos_pieza = st.number_input("Gramos que usa la figura", min_value=1.0, value=35.0, step=1.0)
+        st.write("⏱️ **Tiempo de impresión:**")
+        c_h, c_m = st.columns(2)
+        with c_h:
+            horas_imp = st.number_input("Horas", min_value=0, max_value=72, value=1, step=1)
+        with c_m:
+            minutos_imp = st.number_input("Minutos", min_value=0, max_value=59, value=30, step=5)
+
+    horas_totales = horas_imp + (minutos_imp / 60.0)
+
+    # 2. Insumos Extra (Aros, imanes, etc.)
+    st.markdown("---")
+    opciones_ins = {"Ninguno / Solo ingreso manual": None}
+    for i in insumos:
+        etiqueta_i = f"📎 {i['nombre']} (${float(i['costo_unitario']):.2f} c/u | Quedan {float(i['cantidad_actual']):.0f})"
+        opciones_ins[etiqueta_i] = i
+
+    col_i1, col_i2 = st.columns([2, 1])
+    with col_i1:
+        sel_ins_label = st.selectbox("2️⃣ ¿Lleva algún accesorio extra?", list(opciones_ins.keys()))
+        ins_seleccionado = opciones_ins[sel_ins_label]
+    with col_i2:
+        if ins_seleccionado:
+            cant_insumo = st.number_input("¿Cuántos lleva?", min_value=1, value=1, step=1)
+            costo_extra_manual = 0.0
+        else:
+            cant_insumo = 0
+            costo_extra_manual = st.number_input("Extra manual ($)", min_value=0.0, value=0.0, step=1.0)
+
+    # Cálculos Financieros Reales
+    costo_filamento = gramos_pieza * costo_gramo
+    kw_impresora = float(config["watts_impresora"]) / 1000.0
+    costo_luz = kw_impresora * horas_totales * float(config["tarifa_luz_kwh"])
+    costo_desgaste = horas_totales * float(config["desgaste_hora"])
+    costo_insumos = (cant_insumo * float(ins_seleccionado["costo_unitario"])) if ins_seleccionado else costo_extra_manual
+
+    subtotal_operativo = costo_filamento + costo_luz + costo_desgaste
+    costo_merma = subtotal_operativo * (float(config["porcentaje_merma"]) / 100.0)
+    costo_real_total = round(subtotal_operativo + costo_merma + costo_insumos, 2)
+
+    # Radiografía visual de costos
+    st.markdown("### 🔍 Radiografía de tu Costo Real")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("🧵 Filamento", f"${costo_filamento:.2f}")
+    m2.metric("⚡ Luz + Máquina", f"${(costo_luz + costo_desgaste):.2f}", help=f"Luz CFE: ${costo_luz:.2f} | Desgaste: ${costo_desgaste:.2f}")
+    m3.metric("⚠️ Merma + Extras", f"${(costo_merma + costo_insumos):.2f}", help=f"Merma ({config['porcentaje_merma']}%): ${costo_merma:.2f} | Extras: ${costo_insumos:.2f}")
+
+    st.error(f"🛑 **COSTO REAL DE FABRICACIÓN: ${costo_real_total:.2f} MXN**")
+
+    # Precio Sugerido y Control Deslizable
+    st.markdown("### 🏷️ Elige tu Precio de Venta")
+    precio_sugerido = redondear_cinco(max(costo_real_total * float(config["multiplicador_precio"]), costo_real_total + 10.0))
+    min_slider = float(math.floor(costo_real_total))
+    max_slider = float(max(precio_sugerido * 2.5, min_slider + 100.0))
+
+    st.info(f"💡 **Precio Sugerido:** **${precio_sugerido:.0f} MXN**")
+
+    precio_elegido = st.slider(
+        "Desliza para ajustar el precio al que lo vas a vender ($ MXN):",
+        min_value=min_slider,
+        max_value=max_slider,
+        value=float(precio_sugerido),
+        step=5.0
+    )
+
+    utilidad_neta = round(precio_elegido - costo_real_total, 2)
+
+    if utilidad_neta <= 0:
+        st.warning(f"😬 Cuidado: Si lo vendes en **${precio_elegido:.0f}**, pierdes dinero (**${utilidad_neta:.2f}**).")
+    elif utilidad_neta < costo_real_total * 0.5:
+        st.warning(f"🟡 Ganancia baja: Te quedan **${utilidad_neta:.2f} MXN** libres por pieza.")
+    else:
+        st.success(f"🎉 **¡Excelente! Si lo vendes en ${precio_elegido:.0f}, te ganas ${utilidad_neta:.2f} MXN libres.**")
+
+    # Guardar directamente al Catálogo
+    with st.expander("📸 Guardar esta figura en Mi Catálogo"):
+        with st.form("form_guardar_catalogo", clear_on_submit=True):
+            nombre_modelo = st.text_input("Nombre de la figura (ej. Llavero Ajolote, Dragón Articulado)")
+            foto_modelo = st.file_uploader("Toma una foto o súbela de tu galería", type=["jpg", "jpeg", "png", "webp"])
+            submitted_cat = st.form_submit_button("💾 Guardar en Catálogo")
+
+            if submitted_cat:
+                if not nombre_modelo.strip():
+                    st.error("Por favor escribe el nombre de la figura.")
+                else:
+                    with st.spinner("Guardando figura y subiendo foto..."):
+                        url_foto = subir_imagen_supabase(foto_modelo)
+                        data_cat = {
+                            "nombre": nombre_modelo.strip(),
+                            "imagen_url": url_foto,
+                            "filamento_id": fil_seleccionado["id"] if fil_seleccionado else None,
+                            "gramos": gramos_pieza,
+                            "horas_impresion": round(horas_totales, 2),
+                            "insumo_id": ins_seleccionado["id"] if ins_seleccionado else None,
+                            "cantidad_insumo": cant_insumo,
+                            "costo_extra_manual": costo_extra_manual,
+                            "costo_total": costo_real_total,
+                            "precio_venta": precio_elegido,
+                            "utilidad": utilidad_neta
+                        }
+                        supabase.table("catalogo").insert(data_cat).execute()
+                    st.success(f"✅ ¡'{nombre_modelo}' ya está en tu Catálogo!")
+                    st.rerun()
+
+# ==========================================
+# PESTAÑA 2: CATÁLOGO VISUAL
+# ==========================================
+with tab_cat:
+    st.subheader("🖼️ Mi Catálogo de Figuras")
+    catalogo = get_catalogo()
+
+    if not catalogo:
+        st.info("Aún no tienes figuras guardadas. ¡Calcula una en la pestaña **🧮 Cotizar** y guárdala aquí con su foto!")
+    else:
+        busqueda = st.text_input("🔍 Buscar figura...", placeholder="Escribe el nombre...")
+        modelos_filtrados = [m for m in catalogo if busqueda.lower() in m["nombre"].lower()]
+
+        for idx in range(0, len(modelos_filtrados), 2):
+            cols = st.columns(2)
+            for col_i in range(2):
+                if idx + col_i < len(modelos_filtrados):
+                    item = modelos_filtrados[idx + col_i]
+                    with cols[col_i]:
+                        with st.container(border=True):
+                            if item.get("imagen_url"):
+                                st.image(item["imagen_url"], use_container_width=True)
+                            else:
+                                st.markdown("<div style='height:140px;background:#E2E8F0;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:40px;'>🧊</div>", unsafe_allow_html=True)
+
+                            st.markdown(f"**{item['nombre']}**")
+                            st.markdown(f"🏷️ Venta: **${float(item['precio_venta']):.0f}** | 💵 Ganas: **${float(item['utilidad']):.0f}**")
+                            st.caption(f"Costo real: ${float(item['costo_total']):.2f} • {float(item['gramos']):.0f}g")
+
+                            if st.button("🛒 Me pidieron uno", key=f"ped_btn_{item['id']}"):
+                                st.session_state["modelo_preseleccionado"] = item
+                                st.toast(f"Ve a la pestaña 📦 Pedidos para anotar el cliente de {item['nombre']}")
+
+                            if st.button("🗑️ Borrar", key=f"del_cat_{item['id']}"):
+                                supabase.table("catalogo").delete().eq("id", item["id"]).execute()
+                                st.rerun()
+
+# ==========================================
+# PESTAÑA 3: PEDIDOS Y ESTATUS
+# ==========================================
+with tab_ped:
+    st.subheader("📦 Mis Pedidos")
+
+    catalogo_lista = get_catalogo()
+    pre_item = st.session_state.get("modelo_preseleccionado", None)
+
+    with st.expander("➕ Anotar Nuevo Pedido", expanded=(pre_item is not None)):
+        with st.form("form_nuevo_pedido", clear_on_submit=True):
+            cliente_nombre = st.text_input("Nombre del cliente (amigo, familiar, escuela)")
+
+            opciones_modelos = {"✍️ Figura personalizada / Otra": None}
+            default_idx = 0
+            for idx_m, m in enumerate(catalogo_lista):
+                lbl = f"{m['nombre']} (${float(m['precio_venta']):.0f} c/u)"
+                opciones_modelos[lbl] = m
+                if pre_item and pre_item["id"] == m["id"]:
+                    default_idx = idx_m + 1
+
+            sel_mod_lbl = st.selectbox("Figura que pidió:", list(opciones_modelos.keys()), index=default_idx)
+            mod_obj = opciones_modelos[sel_mod_lbl]
+
+            c_p1, c_p2 = st.columns(2)
+            with c_p1:
+                cantidad_ped = st.number_input("Cantidad de piezas", min_value=1, value=1, step=1)
+            with c_p2:
+                color_notas = st.text_input("Color / Notas (ej. Azul, con llavero)")
+
+            if mod_obj:
+                costo_unit_default = float(mod_obj["costo_total"])
+                precio_unit_default = float(mod_obj["precio_venta"])
+                nombre_final_mod = mod_obj["nombre"]
+            else:
+                nombre_final_mod = st.text_input("Nombre de la figura personalizada", value="Figura 3D")
+                costo_unit_default = st.number_input("Costo total por pieza ($)", min_value=1.0, value=25.0)
+                precio_unit_default = st.number_input("Precio de venta por pieza ($)", min_value=1.0, value=60.0)
+
+            precio_total_calc = precio_unit_default * cantidad_ped
+            costo_total_calc = costo_unit_default * cantidad_ped
+            st.markdown(f"**Total a cobrar al cliente: ${precio_total_calc:.0f} MXN**")
+
+            estatus_pago_init = st.radio(
+                "¿Cómo va el pago?",
+                ["Debe todo", "Anticipo", "Pagado"],
+                horizontal=True
+            )
+            anticipo_monto = st.number_input("Si dio anticipo, ¿cuánto te dio? ($)", min_value=0.0, value=0.0, step=5.0)
+
+            btn_guardar_ped = st.form_submit_button("🚀 Guardar Pedido")
+            if btn_guardar_ped:
+                if not cliente_nombre.strip():
+                    st.error("Escribe el nombre del cliente.")
+                else:
+                    if estatus_pago_init == "Pagado":
+                        pagado_final = precio_total_calc
+                    elif estatus_pago_init == "Anticipo":
+                        pagado_final = min(anticipo_monto, precio_total_calc)
+                    else:
+                        pagado_final = 0.0
+
+                    nuevo_ped = {
+                        "cliente": cliente_nombre.strip(),
+                        "catalogo_id": mod_obj["id"] if mod_obj else None,
+                        "modelo_nombre": nombre_final_mod.strip(),
+                        "cantidad": cantidad_ped,
+                        "color_notas": color_notas.strip(),
+                        "estatus": "Pendiente",
+                        "inventario_descontado": False,
+                        "costo_total_pedido": costo_total_calc,
+                        "precio_total_pedido": precio_total_calc,
+                        "monto_pagado": pagado_final,
+                        "estatus_pago": estatus_pago_init
+                    }
+                    supabase.table("pedidos").insert(nuevo_ped).execute()
+                    if "modelo_preseleccionado" in st.session_state:
+                        del st.session_state["modelo_preseleccionado"]
+                    st.success("✅ ¡Pedido registrado!")
+                    st.rerun()
+
+    st.markdown("---")
+    filtro_est = st.selectbox("Filtrar pedidos:", ["Activos (Por hacer / entregar)", "Todos", "Entregados"])
+    pedidos = get_pedidos()
+
+    if filtro_est == "Activos (Por hacer / entregar)":
+        pedidos_mostrar = [p for p in pedidos if p["estatus"] != "Entregado"]
+    elif filtro_est == "Entregados":
+        pedidos_mostrar = [p for p in pedidos if p["estatus"] == "Entregado"]
+    else:
+        pedidos_mostrar = pedidos
+
+    if not pedidos_mostrar:
+        st.info("No hay pedidos en esta lista.")
+    else:
+        iconos_estatus = {
+            "Pendiente": "🟡 Pendiente",
+            "Imprimiendo": "🔵 Imprimiendo",
+            "Listo": "🟢 Listo",
+            "Entregado": "✅ Entregado"
+        }
+        lista_estados = ["Pendiente", "Imprimiendo", "Listo", "Entregado"]
+
+        for p in pedidos_mostrar:
+            deuda = float(p["precio_total_pedido"]) - float(p["monto_pagado"])
+            with st.container(border=True):
+                c_top1, c_top2 = st.columns([2, 1])
+                with c_top1:
+                    st.markdown(f"### 👤 {p['cliente']}")
+                    st.markdown(f"**{p['cantidad']}x {p['modelo_nombre']}** {f'({p[\"color_notas\"]})' if p.get('color_notas') else ''}")
+                with c_top2:
+                    st.markdown(f"**{iconos_estatus.get(p['estatus'], p['estatus'])}**")
+                    if deuda <= 0:
+                        st.success("Pagado ✅")
+                    else:
+                        st.error(f"Debe: ${deuda:.0f}")
+
+                # Cambiar estatus rápido
+                idx_actual = lista_estados.index(p["estatus"]) if p["estatus"] in lista_estados else 0
+                nuevo_est = st.selectbox(
+                    "Cambiar avance:",
+                    lista_estados,
+                    index=idx_actual,
+                    key=f"est_{p['id']}"
+                )
+                if nuevo_est != p["estatus"]:
+                    supabase.table("pedidos").update({"estatus": nuevo_est}).eq("id", p["id"]).execute()
+                    if nuevo_est in ["Imprimiendo", "Listo", "Entregado"] and not p.get("inventario_descontado"):
+                        descontar_inventario_pedido(p)
+                        st.toast("📉 Se descontó el material del inventario")
+                    st.rerun()
+
+                # Botones de cobro rápido si aún debe
+                if deuda > 0:
+                    if st.button(f"💵 Marcar liquidado (+${deuda:.0f})", key=f"pay_{p['id']}"):
+                        supabase.table("pedidos").update({
+                            "monto_pagado": float(p["precio_total_pedido"]),
+                            "estatus_pago": "Pagado"
+                        }).eq("id", p["id"]).execute()
+                        st.rerun()
+
+# ==========================================
+# PESTAÑA 4: MI DINERO, DEUDORES Y ZONA PAPÁ
+# ==========================================
+with tab_dinero:
+    st.subheader("💰 Mi Alcancía y Cuentas")
+    todos_pedidos = get_pedidos()
+
+    total_cobrado = sum(float(p["monto_pagado"]) for p in todos_pedidos)
+    total_por_cobrar = sum(max(0.0, float(p["precio_total_pedido"]) - float(p["monto_pagado"])) for p in todos_pedidos)
+
+    # Fondo de reposición (costo real de pedidos ya cobrados o entregados)
+    costo_pedidos_pagados = sum(
+        min(float(p["monto_pagado"]), float(p["costo_total_pedido"]))
+        for p in todos_pedidos
+    )
+    ganancia_libre = max(0.0, total_cobrado - costo_pedidos_pagados)
+
+    d1, d2, d3 = st.columns(3)
+    d1.metric("🏦 Dinero Cobrado", f"${total_cobrado:.0f}")
+    d2.metric("🔄 Fondo Material/Luz", f"${costo_pedidos_pagados:.0f}", help="Guarda este dinero para comprar más rollos, luz y repuestos")
+    d3.metric("🎉 Mi Ganancia Libre", f"${ganancia_libre:.0f}", help="¡Esto es lo que te ganaste limpio!")
+
+    st.markdown("---")
+    st.markdown(f"### 📒 ¿Quién me debe dinero? (Total: **${total_por_cobrar:.0f} MXN**)")
+    deudores = [p for p in todos_pedidos if (float(p["precio_total_pedido"]) - float(p["monto_pagado"])) > 0]
+
+    if not deudores:
+        st.success("🎉 ¡Nadie te debe dinero ahorita!")
+    else:
+        for d in deudores:
+            falta = float(d["precio_total_pedido"]) - float(d["monto_pagado"])
+            col_d1, col_d2 = st.columns([2, 1])
+            with col_d1:
+                st.markdown(f"**👤 {d['cliente']}** — {d['cantidad']}x {d['modelo_nombre']} *(Pagó ${float(d['monto_pagado']):.0f} de ${float(d['precio_total_pedido']):.0f})*")
+            with col_d2:
+                if st.button(f"Cobrar ${falta:.0f}", key=f"cob_deuda_{d['id']}"):
+                    supabase.table("pedidos").update({
+                        "monto_pagado": float(d["precio_total_pedido"]),
+                        "estatus_pago": "Pagado"
+                    }).eq("id", d["id"]).execute()
+                    st.rerun()
+
+    st.markdown("---")
+    # ZONA DE PAPÁ PROTEGIDA CON PIN
+    with st.expander("⚙️ Zona de Papá (Tarifas, Desgaste y Respaldo)"):
+        pin_ingresado = st.text_input("Ingresa el PIN de Administrador:", type="password")
+        if pin_ingresado == str(config["pin_papa"]):
+            st.success("Acceso concedido")
+            with st.form("form_config_papa"):
+                c_cfg1, c_cfg2 = st.columns(2)
+                with c_cfg1:
+                    new_luz = st.number_input("Tarifa Luz CFE ($/kWh)", value=float(config["tarifa_luz_kwh"]), step=0.10)
+                    new_watts = st.number_input("Consumo Impresora (Watts)", value=float(config["watts_impresora"]), step=10.0)
+                    new_desgaste = st.number_input("Desgaste Impresora ($/hora)", value=float(config["desgaste_hora"]), step=0.50)
+                with c_cfg2:
+                    new_merma = st.number_input("Porcentaje Merma/Fallas (%)", value=float(config["porcentaje_merma"]), step=1.0)
+                    new_mult = st.number_input("Multiplicador Precio Sugerido", value=float(config["multiplicador_precio"]), step=0.10)
+                    new_pin = st.text_input("Cambiar PIN", value=str(config["pin_papa"]))
+
+                if st.form_submit_button("💾 Guardar Configuración"):
+                    supabase.table("configuracion").update({
+                        "tarifa_luz_kwh": new_luz,
+                        "watts_impresora": new_watts,
+                        "desgaste_hora": new_desgaste,
+                        "porcentaje_merma": new_merma,
+                        "multiplicador_precio": new_mult,
+                        "pin_papa": new_pin
+                    }).eq("id", 1).execute()
+                    st.success("Configuración actualizada.")
+                    st.rerun()
+
+            # Exportar respaldo completo a Excel
+            st.markdown("#### 📥 Descargar Respaldo en Excel")
+            buffer_excel = io.BytesIO()
+            with pd.ExcelWriter(buffer_excel, engine="openpyxl") as writer:
+                pd.DataFrame(todos_pedidos).to_excel(writer, sheet_name="Pedidos", index=False)
+                pd.DataFrame(get_catalogo()).to_excel(writer, sheet_name="Catalogo", index=False)
+                pd.DataFrame(get_inventario(solo_activos=False)).to_excel(writer, sheet_name="Inventario", index=False)
+
+            st.download_button(
+                label="📊 Descargar Excel Completo",
+                data=buffer_excel.getvalue(),
+                file_name="respaldo_taller_3d.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
+        elif pin_ingresado != "":
+            st.error("PIN incorrecto")
+
+# ==========================================
+# PESTAÑA 5: INVENTARIO DE MATERIALES
+# ==========================================
+with tab_mat:
+    st.subheader("🧵 Mis Filamentos e Insumos")
+
+    with st.expander("➕ Registrar Compra de Material Nuevo"):
+        with st.form("form_nuevo_material", clear_on_submit=True):
+            tipo_mat = st.radio("¿Qué compraste?", ["Filamento", "Insumo"], horizontal=True)
+            nombre_mat = st.text_input("Nombre / Color (ej. PLA Blanco, Aros Llavero, Imanes 6x2)")
+
+            cm1, cm2 = st.columns(2)
+            with cm1:
+                cant_mat = st.number_input(
+                    "Cantidad (gramos si es rollo, o piezas si es insumo)",
+                    min_value=1.0,
+                    value=1000.0,
+                    step=10.0
+                )
+            with cm2:
+                costo_mat = st.number_input("¿Cuánto costó todo el rollo/paquete? ($ MXN)", min_value=1.0, value=340.0, step=10.0)
+
+            if st.form_submit_button("💾 Agregar al Inventario"):
+                if not nombre_mat.strip():
+                    st.error("Ponle nombre al material.")
+                else:
+                    unidad_str = "g" if tipo_mat == "Filamento" else "pza"
+                    costo_u = round(costo_mat / cant_mat, 4)
+                    supabase.table("inventario").insert({
+                        "tipo": tipo_mat,
+                        "nombre": nombre_mat.strip(),
+                        "unidad": unidad_str,
+                        "cantidad_inicial": cant_mat,
+                        "cantidad_actual": cant_mat,
+                        "costo_compra": costo_mat,
+                        "costo_unitario": costo_u,
+                        "activo": True
+                    }).execute()
+                    st.success(f"✅ Agregado: {nombre_mat} (${costo_u:.2f}/{unidad_str})")
+                    st.rerun()
+
+    st.markdown("### 📦 Existencias Actuales")
+    inv_actual = get_inventario(solo_activos=True)
+
+    if not inv_actual:
+        st.info("Aún no has registrado rollos ni insumos. ¡Agrega tu primer rollo arriba!")
+    else:
+        for item in inv_actual:
+            inicial = float(item["cantidad_inicial"])
+            actual = float(item["cantidad_actual"])
+            porcentaje = min(1.0, max(0.0, actual / inicial)) if inicial > 0 else 0.0
+            icono = "🧵" if item["tipo"] == "Filamento" else "📎"
+
+            with st.container(border=True):
+                ci1, ci2 = st.columns([3, 1])
+                with ci1:
+                    st.markdown(f"**{icono} {item['nombre']}**")
+                    st.caption(f"Costo: **${float(item['costo_unitario']):.2f} / {item['unidad']}** (Costó ${float(item['costo_compra']):.0f})")
+                    st.progress(porcentaje, text=f"Quedan {actual:.0f} {item['unidad']} de {inicial:.0f} {item['unidad']} ({porcentaje*100:.0f}%)")
+                    if porcentaje <= 0.15:
+                        st.warning("⚠️ ¡Ya queda poquito! Hay que pedir más.")
+                with ci2:
+                    if st.button("🗑️ Se acabó", key=f"arch_inv_{item['id']}"):
+                        supabase.table("inventario").update({"activo": False}).eq("id", item["id"]).execute()
+                        st.rerun()
