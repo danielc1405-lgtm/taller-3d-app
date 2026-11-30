@@ -446,7 +446,8 @@ with tab_ped:
                 c_top1, c_top2 = st.columns([2, 1])
                 with c_top1:
                     st.markdown(f"### 👤 {p['cliente']}")
-                    st.markdown(f"**{p['cantidad']}x {p['modelo_nombre']}** {f'({p[\"color_notas\"]})' if p.get('color_notas') else ''}")
+                    notas_txt = f" ({p['color_notas']})" if p.get('color_notas') else ""
+                    st.markdown(f"**{p['cantidad']}x {p['modelo_nombre']}**{notas_txt}")
                 with c_top2:
                     st.markdown(f"**{iconos_estatus.get(p['estatus'], p['estatus'])}**")
                     if deuda <= 0:
