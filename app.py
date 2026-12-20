@@ -425,7 +425,7 @@ with tab_cat:
                                 st.session_state["modelo_preseleccionado"] = item
                                 st.toast(f"Ve a 📦 Pedidos para agregar {item['nombre']} al carrito")
 
-                                with st.expander("✏️ Editar / Borrar"):
+                            with st.expander("✏️ Editar / Borrar"):
                                 nuevo_precio_cat = st.number_input(
                                     "Nuevo precio ($):",
                                     min_value=1.0,
