@@ -211,7 +211,7 @@ with tab_calc:
     filamentos = get_inventario(tipo="Filamento")
     insumos = get_inventario(tipo="Insumo")
 
-        opciones_fil = {}
+    opciones_fil = {}
     for f in filamentos:
         etiqueta = f"🧵 {f['nombre']} (${float(f['costo_unitario']):.2f}/g • Quedan {float(f['cantidad_actual']):.0f}g)"
         opciones_fil[etiqueta] = f
