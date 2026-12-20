@@ -118,14 +118,27 @@ def _descontar_un_modelo(cat_id, cantidad_pedida):
         return
     modelo = cat_res[0]
 
-    # 1. Descontar filamento
-    if modelo.get("filamento_id"):
+       # 1. Descontar filamentos (soporta hasta 4 colores en filamentos_json o 1 solo en filamento_id)
+    filamentos_lista = modelo.get("filamentos_json") or []
+    if filamentos_lista:
+        for fil_item in filamentos_lista:
+            fil_id = fil_item.get("id")
+            gramos_por_pieza = float(fil_item.get("gramos", 0))
+            if fil_id and gramos_por_pieza > 0:
+                fil_res = supabase.table("inventario").select("*").eq("id", fil_id).execute().data
+                if fil_res:
+                    fil = fil_res[0]
+                    gramos_usar = gramos_por_pieza * cantidad_pedida
+                    nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
+                    supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
+    elif modelo.get("filamento_id"):
         fil_res = supabase.table("inventario").select("*").eq("id", modelo["filamento_id"]).execute().data
         if fil_res:
             fil = fil_res[0]
             gramos_usar = float(modelo["gramos"]) * cantidad_pedida
             nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
             supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
+
 
     # 2. Descontar múltiples insumos (formato JSONB)
     insumos_lista = modelo.get("insumos_json") or []
@@ -198,36 +211,66 @@ with tab_calc:
     filamentos = get_inventario(tipo="Filamento")
     insumos = get_inventario(tipo="Insumo")
 
-    opciones_fil = {"✍️ Escribir precio de rollo manual": None}
+        opciones_fil = {}
     for f in filamentos:
         etiqueta = f"🧵 {f['nombre']} (${float(f['costo_unitario']):.2f}/g • Quedan {float(f['cantidad_actual']):.0f}g)"
         opciones_fil[etiqueta] = f
 
-    sel_fil_label = st.selectbox("1️⃣ Elige tu filamento:", list(opciones_fil.keys()))
-    fil_seleccionado = opciones_fil[sel_fil_label]
+    seleccion_fil_labels = st.multiselect(
+        "1️⃣ Elige tus filamentos (hasta 4 colores):",
+        options=list(opciones_fil.keys()),
+        max_selections=4,
+        placeholder="Selecciona de 1 a 4 rollos (o déjalo vacío para ingreso manual)"
+    )
 
-    col_f1, col_f2 = st.columns(2)
-    with col_f1:
-        if fil_seleccionado:
-            precio_rollo = float(fil_seleccionado["costo_compra"])
-            peso_rollo = float(fil_seleccionado["cantidad_inicial"])
-            costo_gramo = float(fil_seleccionado["costo_unitario"])
-            st.info(f"Rollo de **${precio_rollo:.0f}** ({peso_rollo:.0f}g)\n\nCosto: **${costo_gramo:.2f} / gramo**")
-        else:
-            precio_rollo = st.number_input("Precio del rollo ($ MXN)", min_value=50.0, value=350.0, step=10.0)
-            peso_rollo = st.number_input("Peso del rollo (gramos)", min_value=100.0, value=1000.0, step=100.0)
-            costo_gramo = precio_rollo / peso_rollo if peso_rollo > 0 else 0.35
+    filamentos_elegidos_json = []
+    gramos_pieza = 0.0
+    costo_filamento = 0.0
 
-    with col_f2:
-        gramos_pieza = st.number_input("Gramos que usa la figura", min_value=1.0, value=35.0, step=1.0)
-        st.write("⏱️ **Tiempo de impresión:**")
-        c_h, c_m = st.columns(2)
-        with c_h:
-            horas_imp = st.number_input("Horas", min_value=0, max_value=72, value=1, step=1)
-        with c_m:
-            minutos_imp = st.number_input("Minutos", min_value=0, max_value=59, value=30, step=5)
+    if seleccion_fil_labels:
+        for lbl_fil in seleccion_fil_labels:
+            obj_fil = opciones_fil[lbl_fil]
+            cf_1, cf_2 = st.columns([3, 1])
+            with cf_1:
+                st.markdown(f"**🧵 {obj_fil['nombre']}** (`${float(obj_fil['costo_unitario']):.2f}/g`)")
+            with cf_2:
+                g_color = st.number_input(
+                    "Gramos",
+                    min_value=0.1,
+                    value=10.0,
+                    step=1.0,
+                    key=f"gramos_fil_{obj_fil['id']}",
+                    label_visibility="collapsed"
+                )
+            gramos_pieza += g_color
+            costo_filamento += g_color * float(obj_fil["costo_unitario"])
+            filamentos_elegidos_json.append({
+                "id": obj_fil["id"],
+                "nombre": obj_fil["nombre"],
+                "gramos": round(g_color, 2),
+                "costo_unitario": float(obj_fil["costo_unitario"])
+            })
+        st.info(f"🧵 **Total filamento:** {gramos_pieza:.1f}g  •  **Costo:** ${costo_filamento:.2f} MXN")
+    else:
+        col_f1, col_f2, col_f3 = st.columns(3)
+        with col_f1:
+            precio_rollo = st.number_input("Precio rollo ($)", min_value=50.0, value=350.0, step=10.0)
+        with col_f2:
+            peso_rollo = st.number_input("Peso rollo (g)", min_value=100.0, value=1000.0, step=100.0)
+        with col_f3:
+            gramos_pieza = st.number_input("Gramos figura", min_value=1.0, value=35.0, step=1.0)
+        costo_gramo = precio_rollo / peso_rollo if peso_rollo > 0 else 0.35
+        costo_filamento = gramos_pieza * costo_gramo
+
+    st.write("⏱️ **Tiempo de impresión:**")
+    c_h, c_m = st.columns(2)
+    with c_h:
+        horas_imp = st.number_input("Horas", min_value=0, max_value=72, value=1, step=1)
+    with c_m:
+        minutos_imp = st.number_input("Minutos", min_value=0, max_value=59, value=30, step=5)
 
     horas_totales = horas_imp + (minutos_imp / 60.0)
+
 
     # Múltiples Insumos Extra
     st.markdown("---")
@@ -272,9 +315,9 @@ with tab_calc:
     costo_extra_manual = st.number_input("Otro gasto extra manual ($ MXN, ej. bolsita o pegamento)", min_value=0.0, value=0.0, step=1.0)
     costo_insumos = costo_insumos_inv + costo_extra_manual
 
-    # Cálculos Financieros Reales
-    costo_filamento = gramos_pieza * costo_gramo
+        # Cálculos Financieros Reales
     kw_impresora = float(config["watts_impresora"]) / 1000.0
+
     costo_luz = kw_impresora * horas_totales * float(config["tarifa_luz_kwh"])
     costo_desgaste = horas_totales * float(config["desgaste_hora"])
 
@@ -336,8 +379,9 @@ with tab_calc:
                     data_cat = {
                         "nombre": nombre_articulo_calc.strip(),
                         "imagen_url": url_foto,
-                        "filamento_id": fil_seleccionado["id"] if fil_seleccionado else None,
-                        "gramos": gramos_pieza,
+                        "filamento_id": filamentos_elegidos_json[0]["id"] if len(filamentos_elegidos_json) == 1 else None,
+                        "filamentos_json": filamentos_elegidos_json,
+                        "gramos": round(gramos_pieza, 2),
                         "horas_impresion": round(horas_totales, 2),
                         "insumos_json": insumos_elegidos_json,
                         "costo_extra_manual": costo_extra_manual,
