@@ -425,7 +425,7 @@ with tab_cat:
                                 st.session_state["modelo_preseleccionado"] = item
                                 st.toast(f"Ve a 📦 Pedidos para agregar {item['nombre']} al carrito")
 
-                            with st.expander("✏️ Editar / Borrar"):
+                                with st.expander("✏️ Editar / Borrar"):
                                 nuevo_precio_cat = st.number_input(
                                     "Nuevo precio ($):",
                                     min_value=1.0,
@@ -441,9 +441,33 @@ with tab_cat:
                                     }).eq("id", item["id"]).execute()
                                     st.rerun()
 
+                                st.markdown("---")
+                                nueva_foto_cat = st.file_uploader(
+                                    "📸 Agregar o cambiar foto:",
+                                    type=["jpg", "jpeg", "png", "webp"],
+                                    key=f"edit_img_{item['id']}"
+                                )
+                                if nueva_foto_cat is not None:
+                                    if st.button("💾 Guardar foto", key=f"save_img_{item['id']}"):
+                                        with st.spinner("Subiendo foto..."):
+                                            url_nueva = subir_imagen_supabase(nueva_foto_cat)
+                                            supabase.table("catalogo").update({
+                                                "imagen_url": url_nueva
+                                            }).eq("id", item["id"]).execute()
+                                        st.rerun()
+
+                                if item.get("imagen_url"):
+                                    if st.button("🚫 Quitar foto", key=f"rm_img_{item['id']}"):
+                                        supabase.table("catalogo").update({
+                                            "imagen_url": None
+                                        }).eq("id", item["id"]).execute()
+                                        st.rerun()
+
+                                st.markdown("---")
                                 if st.button("🗑️ Borrar figura", key=f"del_cat_{item['id']}"):
                                     supabase.table("catalogo").delete().eq("id", item["id"]).execute()
                                     st.rerun()
+
 
 # ==========================================
 # PESTAÑA 3: PEDIDOS (CARRITO MULTIPIEZA)
