@@ -109,49 +109,56 @@ def subir_imagen_supabase(uploaded_file) -> str:
     )
     return supabase.storage.from_("catalogo_fotos").get_public_url(file_name)
 
+def _descontar_un_modelo(cat_id, cantidad_pedida):
+    """Descuenta filamento e insumos de un solo modelo del catálogo."""
+    if not cat_id:
+        return
+    cat_res = supabase.table("catalogo").select("*").eq("id", cat_id).execute().data
+    if not cat_res:
+        return
+    modelo = cat_res[0]
+
+    # 1. Descontar filamento
+    if modelo.get("filamento_id"):
+        fil_res = supabase.table("inventario").select("*").eq("id", modelo["filamento_id"]).execute().data
+        if fil_res:
+            fil = fil_res[0]
+            gramos_usar = float(modelo["gramos"]) * cantidad_pedida
+            nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
+            supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
+
+    # 2. Descontar múltiples insumos (formato JSONB)
+    insumos_lista = modelo.get("insumos_json") or []
+    if insumos_lista:
+        for ins_item in insumos_lista:
+            ins_id = ins_item.get("id")
+            cant_por_pieza = float(ins_item.get("cantidad", 0))
+            if ins_id and cant_por_pieza > 0:
+                ins_res = supabase.table("inventario").select("*").eq("id", ins_id).execute().data
+                if ins_res:
+                    ins = ins_res[0]
+                    pzas_usar = cant_por_pieza * cantidad_pedida
+                    nueva_cant_ins = max(0.0, float(ins["cantidad_actual"]) - pzas_usar)
+                    supabase.table("inventario").update({"cantidad_actual": nueva_cant_ins}).eq("id", ins["id"]).execute()
+    elif modelo.get("insumo_id") and float(modelo.get("cantidad_insumo", 0)) > 0:
+        ins_res = supabase.table("inventario").select("*").eq("id", modelo["insumo_id"]).execute().data
+        if ins_res:
+            ins = ins_res[0]
+            pzas_usar = float(modelo["cantidad_insumo"]) * cantidad_pedida
+            nueva_cant_ins = max(0.0, float(ins["cantidad_actual"]) - pzas_usar)
+            supabase.table("inventario").update({"cantidad_actual": nueva_cant_ins}).eq("id", ins["id"]).execute()
+
 def descontar_inventario_pedido(pedido):
-    """Descuenta gramos de filamento y todos los accesorios cuando un pedido avanza."""
+    """Descuenta inventario de todos los artículos del pedido (soporta carrito multipieza y pedidos anteriores)."""
     if pedido.get("inventario_descontado"):
         return
-    cat_id = pedido.get("catalogo_id")
-    cantidad_pedida = int(pedido.get("cantidad", 1))
-    if not cat_id:
-        supabase.table("pedidos").update({"inventario_descontado": True}).eq("id", pedido["id"]).execute()
-        return
 
-    cat_res = supabase.table("catalogo").select("*").eq("id", cat_id).execute().data
-    if cat_res:
-        modelo = cat_res[0]
-        # 1. Descontar filamento
-        if modelo.get("filamento_id"):
-            fil_res = supabase.table("inventario").select("*").eq("id", modelo["filamento_id"]).execute().data
-            if fil_res:
-                fil = fil_res[0]
-                gramos_usar = float(modelo["gramos"]) * cantidad_pedida
-                nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
-                supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
-
-        # 2. Descontar múltiples insumos (formato JSONB)
-        insumos_lista = modelo.get("insumos_json") or []
-        if insumos_lista:
-            for ins_item in insumos_lista:
-                ins_id = ins_item.get("id")
-                cant_por_pieza = float(ins_item.get("cantidad", 0))
-                if ins_id and cant_por_pieza > 0:
-                    ins_res = supabase.table("inventario").select("*").eq("id", ins_id).execute().data
-                    if ins_res:
-                        ins = ins_res[0]
-                        pzas_usar = cant_por_pieza * cantidad_pedida
-                        nueva_cant_ins = max(0.0, float(ins["cantidad_actual"]) - pzas_usar)
-                        supabase.table("inventario").update({"cantidad_actual": nueva_cant_ins}).eq("id", ins["id"]).execute()
-        # Compatibilidad con modelos anteriores de 1 solo insumo
-        elif modelo.get("insumo_id") and float(modelo.get("cantidad_insumo", 0)) > 0:
-            ins_res = supabase.table("inventario").select("*").eq("id", modelo["insumo_id"]).execute().data
-            if ins_res:
-                ins = ins_res[0]
-                pzas_usar = float(modelo["cantidad_insumo"]) * cantidad_pedida
-                nueva_cant_ins = max(0.0, float(ins["cantidad_actual"]) - pzas_usar)
-                supabase.table("inventario").update({"cantidad_actual": nueva_cant_ins}).eq("id", ins["id"]).execute()
+    items_json = pedido.get("items_json") or []
+    if items_json:
+        for it in items_json:
+            _descontar_un_modelo(it.get("catalogo_id"), int(it.get("cantidad", 1)))
+    else:
+        _descontar_un_modelo(pedido.get("catalogo_id"), int(pedido.get("cantidad", 1)))
 
     supabase.table("pedidos").update({"inventario_descontado": True}).eq("id", pedido["id"]).execute()
 
@@ -166,8 +173,11 @@ st.caption("Control de costos, catálogo y ventas")
 
 config = get_config()
 
+if "carrito_pedido" not in st.session_state:
+    st.session_state["carrito_pedido"] = []
+
 tab_calc, tab_cat, tab_ped, tab_dinero, tab_mat = st.tabs([
-    "🧮 Cotizar",
+    "🧮 Cotizar / Crear",
     "🖼️ Catálogo",
     "📦 Pedidos",
     "💰 Mi Dinero",
@@ -175,14 +185,14 @@ tab_calc, tab_cat, tab_ped, tab_dinero, tab_mat = st.tabs([
 ])
 
 # ==========================================
-# PESTAÑA 1: CALCULADORA DE COSTOS Y PRECIO
+# PESTAÑA 1: COTIZAR Y CREAR ARTÍCULOS
 # ==========================================
 with tab_calc:
     st.subheader("¿Cuánto me cuesta hacerlo?")
 
     nombre_articulo_calc = st.text_input(
         "🏷️ Nombre del artículo:",
-        placeholder="Ej. Clicker, Llavero Ajolote, Dragón Articulado..."
+        placeholder="Ej. Clicker Quesito, Carita, Estrella..."
     )
 
     filamentos = get_inventario(tipo="Filamento")
@@ -310,36 +320,34 @@ with tab_calc:
             f"🐷 **Ahorro ({pct_ahorro_cfg:.0f}%):** ${ahorro_pieza:.2f}  •  💵 **Libre para gastar:** ${libre_pieza:.2f}"
         )
 
-    with st.expander("📸 Guardar esta figura en Mi Catálogo"):
-        with st.form("form_guardar_catalogo", clear_on_submit=True):
-            nombre_modelo = st.text_input(
-                "Nombre de la figura:",
-                value=nombre_articulo_calc
-            )
-            foto_modelo = st.file_uploader("Toma una foto o súbela de tu galería", type=["jpg", "jpeg", "png", "webp"])
-            submitted_cat = st.form_submit_button("💾 Guardar en Catálogo")
+    # Guardar directamente al Catálogo (siempre visible)
+    st.markdown("---")
+    st.markdown("### 📸 Guardar este artículo en Mi Catálogo")
+    with st.form("form_guardar_catalogo", clear_on_submit=True):
+        foto_modelo = st.file_uploader("Toma una foto o súbela de tu galería (opcional)", type=["jpg", "jpeg", "png", "webp"])
+        submitted_cat = st.form_submit_button("💾 Guardar en Catálogo", type="primary")
 
-            if submitted_cat:
-                if not nombre_modelo.strip():
-                    st.error("Por favor escribe el nombre de la figura.")
-                else:
-                    with st.spinner("Guardando figura y subiendo foto..."):
-                        url_foto = subir_imagen_supabase(foto_modelo)
-                        data_cat = {
-                            "nombre": nombre_modelo.strip(),
-                            "imagen_url": url_foto,
-                            "filamento_id": fil_seleccionado["id"] if fil_seleccionado else None,
-                            "gramos": gramos_pieza,
-                            "horas_impresion": round(horas_totales, 2),
-                            "insumos_json": insumos_elegidos_json,
-                            "costo_extra_manual": costo_extra_manual,
-                            "costo_total": costo_real_total,
-                            "precio_venta": precio_elegido,
-                            "utilidad": utilidad_neta
-                        }
-                        supabase.table("catalogo").insert(data_cat).execute()
-                    st.success(f"✅ ¡'{nombre_modelo}' ya está en tu Catálogo!")
-                    st.rerun()
+        if submitted_cat:
+            if not nombre_articulo_calc.strip():
+                st.error("Escribe arriba el **Nombre del artículo** antes de guardarlo.")
+            else:
+                with st.spinner("Guardando figura y subiendo foto..."):
+                    url_foto = subir_imagen_supabase(foto_modelo)
+                    data_cat = {
+                        "nombre": nombre_articulo_calc.strip(),
+                        "imagen_url": url_foto,
+                        "filamento_id": fil_seleccionado["id"] if fil_seleccionado else None,
+                        "gramos": gramos_pieza,
+                        "horas_impresion": round(horas_totales, 2),
+                        "insumos_json": insumos_elegidos_json,
+                        "costo_extra_manual": costo_extra_manual,
+                        "costo_total": costo_real_total,
+                        "precio_venta": precio_elegido,
+                        "utilidad": utilidad_neta
+                    }
+                    supabase.table("catalogo").insert(data_cat).execute()
+                st.success(f"✅ ¡'{nombre_articulo_calc}' ya está en tu Catálogo y listo para pedidos!")
+                st.rerun()
 
 # ==========================================
 # PESTAÑA 2: CATÁLOGO VISUAL (MODO CLIENTES)
@@ -349,7 +357,7 @@ with tab_cat:
     catalogo = get_catalogo()
 
     if not catalogo:
-        st.info("Aún no tienes figuras guardadas. ¡Calcula una en la pestaña **🧮 Cotizar** y guárdala aquí con su foto!")
+        st.info("Aún no tienes figuras guardadas. ¡Crea una en **🧮 Cotizar / Crear** y guárdala aquí con su foto!")
     else:
         busqueda = st.text_input("🔍 Buscar figura...", placeholder="Escribe el nombre...")
         modelos_filtrados = [m for m in catalogo if busqueda.lower() in m["nombre"].lower()]
@@ -371,23 +379,40 @@ with tab_cat:
 
                             if st.button("🛒 Pedir", key=f"ped_btn_{item['id']}"):
                                 st.session_state["modelo_preseleccionado"] = item
-                                st.toast(f"Ve a 📦 Pedidos para anotar el cliente de {item['nombre']}")
+                                st.toast(f"Ve a 📦 Pedidos para agregar {item['nombre']} al carrito")
 
-                            if st.button("🗑️ Borrar", key=f"del_cat_{item['id']}"):
-                                supabase.table("catalogo").delete().eq("id", item["id"]).execute()
-                                st.rerun()
+                            with st.expander("✏️ Editar / Borrar"):
+                                nuevo_precio_cat = st.number_input(
+                                    "Nuevo precio ($):",
+                                    min_value=1.0,
+                                    value=float(item["precio_venta"]),
+                                    step=5.0,
+                                    key=f"edit_p_{item['id']}"
+                                )
+                                if st.button("💾 Guardar precio", key=f"save_p_{item['id']}"):
+                                    nueva_util = round(nuevo_precio_cat - float(item["costo_total"]), 2)
+                                    supabase.table("catalogo").update({
+                                        "precio_venta": nuevo_precio_cat,
+                                        "utilidad": nueva_util
+                                    }).eq("id", item["id"]).execute()
+                                    st.rerun()
+
+                                if st.button("🗑️ Borrar figura", key=f"del_cat_{item['id']}"):
+                                    supabase.table("catalogo").delete().eq("id", item["id"]).execute()
+                                    st.rerun()
 
 # ==========================================
-# PESTAÑA 3: PEDIDOS Y ESTATUS (DINÁMICO)
+# PESTAÑA 3: PEDIDOS (CARRITO MULTIPIEZA)
 # ==========================================
 with tab_ped:
     st.subheader("📦 Mis Pedidos")
 
     catalogo_lista = get_catalogo()
     pre_item = st.session_state.get("modelo_preseleccionado", None)
+    expandir_nuevo = (pre_item is not None) or (len(st.session_state["carrito_pedido"]) > 0)
 
-    with st.expander("➕ Anotar Nuevo Pedido", expanded=(pre_item is not None)):
-        cliente_nombre = st.text_input("Nombre del cliente (amigo, familiar, escuela)", key="ped_cliente")
+    with st.expander("➕ Anotar Nuevo Pedido (1 o varias figuras)", expanded=expandir_nuevo):
+        st.markdown("**1️⃣ Agrega las figuras al pedido:**")
 
         opciones_modelos = {}
         default_idx = 0
@@ -398,16 +423,15 @@ with tab_ped:
                 default_idx = idx_m
         opciones_modelos["✍️ Figura personalizada / Otra"] = None
 
-        sel_mod_lbl = st.selectbox("Figura que pidió:", list(opciones_modelos.keys()), index=default_idx, key="ped_modelo_sel")
+        sel_mod_lbl = st.selectbox("Figura:", list(opciones_modelos.keys()), index=default_idx, key="ped_modelo_sel")
         mod_obj = opciones_modelos[sel_mod_lbl]
 
         c_p1, c_p2 = st.columns(2)
         with c_p1:
-            cantidad_ped = st.number_input("Cantidad de piezas", min_value=1, value=1, step=1, key="ped_cant")
+            cantidad_ped = st.number_input("Cantidad", min_value=1, value=1, step=1, key="ped_cant")
         with c_p2:
-            color_notas = st.text_input("Color / Notas (ej. Amarillo, con llavero)", key="ped_notas")
+            color_notas = st.text_input("Color / Notas (opcional)", key="ped_notas")
 
-        # Si eligió del catálogo, jala costo y precio directo sin mostrar costos en pantalla
         if mod_obj:
             costo_unit_default = float(mod_obj["costo_total"])
             precio_unit_default = float(mod_obj["precio_venta"])
@@ -416,62 +440,106 @@ with tab_ped:
             nombre_final_mod = st.text_input("Nombre de la figura personalizada", value="Figura 3D", key="ped_pers_nom")
             cp_m1, cp_m2 = st.columns(2)
             with cp_m1:
-                costo_unit_default = st.number_input("Costo estimado ($)", min_value=1.0, value=25.0, key="ped_pers_cos")
+                costo_unit_default = st.number_input("Costo estimado ($)", min_value=1.0, value=10.0, key="ped_pers_cos")
             with cp_m2:
-                precio_unit_default = st.number_input("Precio de venta ($)", min_value=1.0, value=60.0, key="ped_pers_pre")
+                precio_unit_default = st.number_input("Precio de venta ($)", min_value=1.0, value=25.0, key="ped_pers_pre")
 
-        precio_total_calc = precio_unit_default * cantidad_ped
-        costo_total_calc = costo_unit_default * cantidad_ped
+        if st.button("➕ Agregar figura a este pedido", key="btn_add_cart"):
+            st.session_state["carrito_pedido"].append({
+                "catalogo_id": mod_obj["id"] if mod_obj else None,
+                "nombre": nombre_final_mod.strip(),
+                "cantidad": int(cantidad_ped),
+                "costo_unit": float(costo_unit_default),
+                "precio_unit": float(precio_unit_default),
+                "notas": color_notas.strip()
+            })
+            if "modelo_preseleccionado" in st.session_state:
+                del st.session_state["modelo_preseleccionado"]
+            st.rerun()
 
-        st.info(f"💵 **Total a cobrar al cliente: ${precio_total_calc:.0f} MXN**")
+        # Mostrar carrito actual
+        carrito = st.session_state["carrito_pedido"]
+        if carrito:
+            st.markdown("---")
+            st.markdown("**🛒 Artículos en este pedido:**")
+            total_piezas_cart = 0
+            total_precio_cart = 0.0
+            total_costo_cart = 0.0
 
-        estatus_pago_init = st.radio(
-            "¿Cómo va el pago?",
-            ["Debe todo", "Anticipo", "Pagado"],
-            horizontal=True,
-            key="ped_est_pago"
-        )
+            for idx_c, item_c in enumerate(carrito):
+                sub_p = item_c["cantidad"] * item_c["precio_unit"]
+                sub_c = item_c["cantidad"] * item_c["costo_unit"]
+                total_piezas_cart += item_c["cantidad"]
+                total_precio_cart += sub_p
+                total_costo_cart += sub_c
 
-        anticipo_monto = 0.0
-        if estatus_pago_init == "Anticipo":
-            anticipo_monto = st.number_input(
-                "¿Cuánto te dio de anticipo? ($)",
-                min_value=0.0,
-                max_value=float(precio_total_calc),
-                value=0.0,
-                step=5.0,
-                key="ped_anticipo"
+                cc1, cc2 = st.columns([4, 1])
+                with cc1:
+                    nota_c = f" ({item_c['notas']})" if item_c["notas"] else ""
+                    st.markdown(f"• **{item_c['cantidad']}x {item_c['nombre']}**{nota_c} — **${sub_p:.0f}**")
+                with cc2:
+                    if st.button("❌", key=f"rm_cart_{idx_c}"):
+                        st.session_state["carrito_pedido"].pop(idx_c)
+                        st.rerun()
+
+            st.info(f"📦 **{total_piezas_cart} piezas**  •  💵 **Total a cobrar: ${total_precio_cart:.0f} MXN**")
+
+            st.markdown("**2️⃣ Datos del cliente y pago:**")
+            cliente_nombre = st.text_input("Nombre del cliente (amigo, familiar, escuela)", key="ped_cliente")
+
+            estatus_pago_init = st.radio(
+                "¿Cómo va el pago?",
+                ["Debe todo", "Anticipo", "Pagado"],
+                horizontal=True,
+                key="ped_est_pago"
             )
 
-        if st.button("🚀 Guardar Pedido", type="primary", key="btn_save_ped"):
-            if not cliente_nombre.strip():
-                st.error("Escribe el nombre del cliente.")
-            else:
-                if estatus_pago_init == "Pagado":
-                    pagado_final = precio_total_calc
-                elif estatus_pago_init == "Anticipo":
-                    pagado_final = min(anticipo_monto, precio_total_calc)
-                else:
-                    pagado_final = 0.0
+            anticipo_monto = 0.0
+            if estatus_pago_init == "Anticipo":
+                anticipo_monto = st.number_input(
+                    "¿Cuánto te dio de anticipo? ($)",
+                    min_value=0.0,
+                    max_value=float(total_precio_cart),
+                    value=0.0,
+                    step=5.0,
+                    key="ped_anticipo"
+                )
 
-                nuevo_ped = {
-                    "cliente": cliente_nombre.strip(),
-                    "catalogo_id": mod_obj["id"] if mod_obj else None,
-                    "modelo_nombre": nombre_final_mod.strip(),
-                    "cantidad": cantidad_ped,
-                    "color_notas": color_notas.strip(),
-                    "estatus": "Pendiente",
-                    "inventario_descontado": False,
-                    "costo_total_pedido": costo_total_calc,
-                    "precio_total_pedido": precio_total_calc,
-                    "monto_pagado": pagado_final,
-                    "estatus_pago": estatus_pago_init
-                }
-                supabase.table("pedidos").insert(nuevo_ped).execute()
-                if "modelo_preseleccionado" in st.session_state:
-                    del st.session_state["modelo_preseleccionado"]
-                st.success("✅ ¡Pedido registrado!")
-                st.rerun()
+            if st.button("🚀 Guardar Pedido Completo", type="primary", key="btn_save_ped"):
+                if not cliente_nombre.strip():
+                    st.error("Escribe el nombre del cliente.")
+                else:
+                    if estatus_pago_init == "Pagado":
+                        pagado_final = total_precio_cart
+                    elif estatus_pago_init == "Anticipo":
+                        pagado_final = min(anticipo_monto, total_precio_cart)
+                    else:
+                        pagado_final = 0.0
+
+                    resumen_nombres = ", ".join([f"{it['cantidad']}x {it['nombre']}" for it in carrito])
+                    notas_unidas = " | ".join([it["notas"] for it in carrito if it["notas"]])
+
+                    nuevo_ped = {
+                        "cliente": cliente_nombre.strip(),
+                        "catalogo_id": carrito[0]["catalogo_id"] if len(carrito) == 1 else None,
+                        "modelo_nombre": resumen_nombres,
+                        "cantidad": total_piezas_cart,
+                        "color_notas": notas_unidas,
+                        "items_json": carrito,
+                        "estatus": "Pendiente",
+                        "inventario_descontado": False,
+                        "corte_hecho": False,
+                        "costo_total_pedido": round(total_costo_cart, 2),
+                        "precio_total_pedido": round(total_precio_cart, 2),
+                        "monto_pagado": round(pagado_final, 2),
+                        "estatus_pago": estatus_pago_init
+                    }
+                    supabase.table("pedidos").insert(nuevo_ped).execute()
+                    st.session_state["carrito_pedido"] = []
+                    st.success("✅ ¡Pedido guardado!")
+                    st.rerun()
+        else:
+            st.caption("Agrega al menos una figura arriba para armar el pedido.")
 
     st.markdown("---")
     filtro_est = st.selectbox("Filtrar pedidos:", ["Activos (Por hacer / entregar)", "Todos", "Entregados"])
@@ -500,13 +568,19 @@ with tab_ped:
             with st.container(border=True):
                 c_top1, c_top2 = st.columns([2, 1])
                 with c_top1:
-                    st.markdown(f"### 👤 {p['cliente']}")
-                    notas_txt = f" ({p['color_notas']})" if p.get("color_notas") else ""
-                    st.markdown(f"**{p['cantidad']}x {p['modelo_nombre']}**{notas_txt}")
+                    st.markdown(f"### Pedido #{p['id']} • 👤 {p['cliente']}")
+                    items_p = p.get("items_json") or []
+                    if items_p:
+                        for it in items_p:
+                            n_it = f" ({it['notas']})" if it.get("notas") else ""
+                            st.markdown(f"• **{it['cantidad']}x {it['nombre']}**{n_it}")
+                    else:
+                        notas_txt = f" ({p['color_notas']})" if p.get("color_notas") else ""
+                        st.markdown(f"**{p['cantidad']}x {p['modelo_nombre']}**{notas_txt}")
                 with c_top2:
                     st.markdown(f"**{iconos_estatus.get(p['estatus'], p['estatus'])}**")
                     if deuda <= 0:
-                        st.success("Pagado ✅")
+                        st.success(f"Pagado (${float(p['precio_total_pedido']):.0f}) ✅")
                     else:
                         st.error(f"Debe: ${deuda:.0f}")
 
@@ -524,16 +598,22 @@ with tab_ped:
                         st.toast("📉 Se descontó el material y accesorios del inventario")
                     st.rerun()
 
-                if deuda > 0:
-                    if st.button(f"💵 Marcar liquidado (+${deuda:.0f})", key=f"pay_{p['id']}"):
-                        supabase.table("pedidos").update({
-                            "monto_pagado": float(p["precio_total_pedido"]),
-                            "estatus_pago": "Pagado"
-                        }).eq("id", p["id"]).execute()
+                cb1, cb2 = st.columns([2, 1])
+                with cb1:
+                    if deuda > 0:
+                        if st.button(f"💵 Marcar liquidado (+${deuda:.0f})", key=f"pay_{p['id']}"):
+                            supabase.table("pedidos").update({
+                                "monto_pagado": float(p["precio_total_pedido"]),
+                                "estatus_pago": "Pagado"
+                            }).eq("id", p["id"]).execute()
+                            st.rerun()
+                with cb2:
+                    if st.button("🗑️ Cancelar", key=f"del_ped_{p['id']}"):
+                        supabase.table("pedidos").delete().eq("id", p["id"]).execute()
                         st.rerun()
 
 # ==========================================
-# PESTAÑA 4: MI DINERO, AHORRO Y ZONA PAPÁ
+# PESTAÑA 4: MI DINERO, CORTE Y ZONA PAPÁ
 # ==========================================
 with tab_dinero:
     st.subheader("💰 Mi Alcancía y Cuentas")
@@ -554,11 +634,97 @@ with tab_dinero:
 
     row1_c1, row1_c2 = st.columns(2)
     row1_c1.metric("🏦 Total Cobrado", f"${total_cobrado:.0f}")
-    row1_c2.metric("🔄 Fondo Material/Luz", f"${costo_pedidos_pagados:.0f}", help="Dinero para reponer rollos, accesorios, luz y máquina")
+    row1_c2.metric("🔄 Fondo Material/Luz", f"${costo_pedidos_pagados:.0f}", help="Dinero acumulado para reponer rollos, accesorios, luz y máquina")
 
     row2_c1, row2_c2 = st.columns(2)
-    row2_c1.metric(f"🐷 Mi Ahorro ({pct_ahorro:.0f}%)", f"${fondo_ahorro:.0f}", help="Ahorro para metas grandes")
+    row2_c1.metric(f"🐷 Mi Ahorro ({pct_ahorro:.0f}%)", f"${fondo_ahorro:.0f}", help="Ahorro acumulado para metas grandes")
     row2_c2.metric("🎉 Libre para Gastar", f"${dinero_libre:.0f}", help="¡Lo que puedes usar libremente!")
+
+    # ==========================================
+    # NUEVO APARTADO: CORTE Y RETENCIONES POR PEDIDO
+    # ==========================================
+    st.markdown("---")
+    st.markdown("### 🧾 Corte y Retenciones por Pedido")
+    st.caption("Aquí ves exactamente cuánto retener de producción, cuánto va a ahorro y cuánto le queda libre en cada pedido pagado.")
+
+    pedidos_pagados = [p for p in todos_pedidos if float(p["monto_pagado"]) >= float(p["precio_total_pedido"]) and float(p["precio_total_pedido"]) > 0]
+    pendientes_corte = [p for p in pedidos_pagados if not p.get("corte_hecho")]
+    ya_cortados = [p for p in pedidos_pagados if p.get("corte_hecho")]
+
+    if not pendientes_corte:
+        st.success("✅ Están al corriente: no hay pedidos pagados pendientes de hacer corte.")
+    else:
+        sum_retener = sum(float(p["costo_total_pedido"]) for p in pendientes_corte)
+        sum_venta = sum(float(p["precio_total_pedido"]) for p in pendientes_corte)
+        sum_gan = max(0.0, sum_venta - sum_retener)
+        sum_ahorro = sum_gan * (pct_ahorro / 100.0)
+        sum_libre = sum_gan - sum_ahorro
+
+        st.warning(
+            f"📌 **Pendiente de repartir ({len(pendientes_corte)} pedido(s)):**\n\n"
+            f"🔄 **Retener producción:** ${sum_retener:.2f}  •  "
+            f"🐷 **Apartar ahorro:** ${sum_ahorro:.2f}  •  "
+            f"🎉 **Libre para Diego:** ${sum_libre:.2f}"
+        )
+
+        for p in pendientes_corte:
+            venta_p = float(p["precio_total_pedido"])
+            costo_p = float(p["costo_total_pedido"])
+            gan_p = max(0.0, venta_p - costo_p)
+            ahorro_p = gan_p * (pct_ahorro / 100.0)
+            libre_p = gan_p - ahorro_p
+
+            with st.container(border=True):
+                st.markdown(f"**Pedido #{p['id']} — 👤 {p['cliente']}** ({p['cantidad']} pzas)")
+                items_p = p.get("items_json") or []
+                if items_p:
+                    filas_desglose = []
+                    for it in items_p:
+                        c_tot = it["cantidad"] * float(it["costo_unit"])
+                        v_tot = it["cantidad"] * float(it["precio_unit"])
+                        g_tot = max(0.0, v_tot - c_tot)
+                        ah_tot = g_tot * (pct_ahorro / 100.0)
+                        li_tot = g_tot - ah_tot
+                        filas_desglose.append({
+                            "Cant": it["cantidad"],
+                            "Artículo": it["nombre"],
+                            "Costo Prod": f"${c_tot:.2f}",
+                            "Venta": f"${v_tot:.2f}",
+                            "Ahorro": f"${ah_tot:.2f}",
+                            "Utilidad": f"${li_tot:.2f}"
+                        })
+                    st.dataframe(pd.DataFrame(filas_desglose), use_container_width=True, hide_index=True)
+                else:
+                    st.caption(f"{p['cantidad']}x {p['modelo_nombre']}")
+
+                mc1, mc2, mc3, mc4 = st.columns(4)
+                mc1.metric("Venta", f"${venta_p:.2f}")
+                mc2.metric("Retener Prod.", f"${costo_p:.2f}")
+                mc3.metric("Ahorro", f"${ahorro_p:.2f}")
+                mc4.metric("Utilidad", f"${libre_p:.2f}")
+
+                if st.button(f"✅ Marcar Corte Hecho (Pedido #{p['id']})", key=f"corte_ok_{p['id']}"):
+                    supabase.table("pedidos").update({"corte_hecho": True}).eq("id", p["id"]).execute()
+                    st.rerun()
+
+    if ya_cortados:
+        with st.expander(f"📜 Historial de cortes ya realizados ({len(ya_cortados)})"):
+            filas_hist = []
+            for p in ya_cortados:
+                v_p = float(p["precio_total_pedido"])
+                c_p = float(p["costo_total_pedido"])
+                g_p = max(0.0, v_p - c_p)
+                filas_hist.append({
+                    "Pedido": f"#{p['id']}",
+                    "Cliente": p["cliente"],
+                    "Pzas": p["cantidad"],
+                    "Artículos": p["modelo_nombre"],
+                    "Costo Prod": f"${c_p:.2f}",
+                    "Venta": f"${v_p:.2f}",
+                    "Ahorro": f"${g_p * (pct_ahorro / 100.0):.2f}",
+                    "Utilidad": f"${g_p * (1 - pct_ahorro / 100.0):.2f}"
+                })
+            st.dataframe(pd.DataFrame(filas_hist), use_container_width=True, hide_index=True)
 
     st.markdown("---")
     st.markdown(f"### 📒 ¿Quién me debe dinero? (Total: **${total_por_cobrar:.0f} MXN**)")
@@ -571,7 +737,7 @@ with tab_dinero:
             falta = float(d["precio_total_pedido"]) - float(d["monto_pagado"])
             col_d1, col_d2 = st.columns([2, 1])
             with col_d1:
-                st.markdown(f"**👤 {d['cliente']}** — {d['cantidad']}x {d['modelo_nombre']} *(Pagó ${float(d['monto_pagado']):.0f} de ${float(d['precio_total_pedido']):.0f})*")
+                st.markdown(f"**Pedido #{d['id']} • 👤 {d['cliente']}** — {d['modelo_nombre']} *(Pagó ${float(d['monto_pagado']):.0f} de ${float(d['precio_total_pedido']):.0f})*")
             with col_d2:
                 if st.button(f"Cobrar ${falta:.0f}", key=f"cob_deuda_{d['id']}"):
                     supabase.table("pedidos").update({
@@ -620,7 +786,7 @@ with tab_dinero:
             st.download_button(
                 label="📊 Descargar Excel Completo",
                 data=buffer_excel.getvalue(),
-                file_name="respaldo_taller_3d.xlsx",
+                file_name="respaldo_3_diego.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
         elif pin_ingresado != "":
