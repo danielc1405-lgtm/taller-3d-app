@@ -147,13 +147,13 @@ def _descontar_un_modelo(cat_id, cantidad_pedida, filamento_override_id=None):
                 nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
                 supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
 
-    elif modelo.get("filamento_id"):
-        fil_res = supabase.table("inventario").select("*").eq("id", modelo["filamento_id"]).execute().data
-        if fil_res:
-            fil = fil_res[0]
-            gramos_usar = float(modelo["gramos"]) * cantidad_pedida
-            nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
-            supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
+        elif modelo.get("filamento_id"):
+            fil_res = supabase.table("inventario").select("*").eq("id", modelo["filamento_id"]).execute().data
+            if fil_res:
+                fil = fil_res[0]
+                gramos_usar = float(modelo["gramos"]) * cantidad_pedida
+                nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
+                supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
 
 
     # 2. Descontar múltiples insumos (formato JSONB)
