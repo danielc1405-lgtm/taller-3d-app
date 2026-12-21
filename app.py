@@ -109,7 +109,7 @@ def subir_imagen_supabase(uploaded_file) -> str:
     )
     return supabase.storage.from_("catalogo_fotos").get_public_url(file_name)
 
-def _descontar_un_modelo(cat_id, cantidad_pedida):
+def _descontar_un_modelo(cat_id, cantidad_pedida, filamento_override_id=None):
     """Descuenta filamento e insumos de un solo modelo del catálogo."""
     if not cat_id:
         return
@@ -118,19 +118,35 @@ def _descontar_un_modelo(cat_id, cantidad_pedida):
         return
     modelo = cat_res[0]
 
-       # 1. Descontar filamentos (soporta hasta 4 colores en filamentos_json o 1 solo en filamento_id)
-    filamentos_lista = modelo.get("filamentos_json") or []
-    if filamentos_lista:
-        for fil_item in filamentos_lista:
-            fil_id = fil_item.get("id")
-            gramos_por_pieza = float(fil_item.get("gramos", 0))
-            if fil_id and gramos_por_pieza > 0:
-                fil_res = supabase.table("inventario").select("*").eq("id", fil_id).execute().data
-                if fil_res:
-                    fil = fil_res[0]
-                    gramos_usar = gramos_por_pieza * cantidad_pedida
-                    nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
-                    supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
+    # 1. Descontar filamentos (prioriza si eligieron otro rollo en el pedido)
+    if filamento_override_id:
+        fil_res = supabase.table("inventario").select("*").eq("id", filamento_override_id).execute().data
+        if fil_res:
+            fil = fil_res[0]
+            gramos_usar = float(modelo["gramos"]) * cantidad_pedida
+            nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
+            supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
+    else:
+        filamentos_lista = modelo.get("filamentos_json") or []
+        if filamentos_lista:
+            for fil_item in filamentos_lista:
+                fil_id = fil_item.get("id")
+                gramos_por_pieza = float(fil_item.get("gramos", 0))
+                if fil_id and gramos_por_pieza > 0:
+                    fil_res = supabase.table("inventario").select("*").eq("id", fil_id).execute().data
+                    if fil_res:
+                        fil = fil_res[0]
+                        gramos_usar = gramos_por_pieza * cantidad_pedida
+                        nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
+                        supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
+        elif modelo.get("filamento_id"):
+            fil_res = supabase.table("inventario").select("*").eq("id", modelo["filamento_id"]).execute().data
+            if fil_res:
+                fil = fil_res[0]
+                gramos_usar = float(modelo["gramos"]) * cantidad_pedida
+                nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
+                supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
+
     elif modelo.get("filamento_id"):
         fil_res = supabase.table("inventario").select("*").eq("id", modelo["filamento_id"]).execute().data
         if fil_res:
@@ -169,7 +185,12 @@ def descontar_inventario_pedido(pedido):
     items_json = pedido.get("items_json") or []
     if items_json:
         for it in items_json:
-            _descontar_un_modelo(it.get("catalogo_id"), int(it.get("cantidad", 1)))
+            _descontar_un_modelo(
+                it.get("catalogo_id"),
+                int(it.get("cantidad", 1)),
+                filamento_override_id=it.get("filamento_override_id")
+            )
+
     else:
         _descontar_un_modelo(pedido.get("catalogo_id"), int(pedido.get("cantidad", 1)))
 
@@ -500,10 +521,43 @@ with tab_ped:
         with c_p2:
             color_notas = st.text_input("Color / Notas (opcional)", key="ped_notas")
 
+                filamento_override_id = None
         if mod_obj:
             costo_unit_default = float(mod_obj["costo_total"])
             precio_unit_default = float(mod_obj["precio_venta"])
             nombre_final_mod = mod_obj["nombre"]
+
+            # Selector opcional para cambiar de filamento y ajustar el costo real
+            fils_inv = get_inventario(tipo="Filamento")
+            ops_fil_ped = {"Usar el filamento original del catálogo": None}
+            for f_inv in fils_inv:
+                ops_fil_ped[f"🧵 {f_inv['nombre']} (${float(f_inv['costo_unitario']):.2f}/g)"] = f_inv
+
+            sel_fil_ped = st.selectbox(
+                "¿Lo vas a imprimir con otro filamento? (Opcional):",
+                list(ops_fil_ped.keys()),
+                key="ped_fil_override"
+            )
+            fil_ov_obj = ops_fil_ped[sel_fil_ped]
+
+            if fil_ov_obj:
+                filamento_override_id = fil_ov_obj["id"]
+                gramos_mod = float(mod_obj.get("gramos", 0))
+                # Calcular diferencia de costo del filamento + merma
+                costo_fil_orig = 0.0
+                fils_json_mod = mod_obj.get("filamentos_json") or []
+                if fils_json_mod:
+                    costo_fil_orig = sum(float(x.get("gramos", 0)) * float(x.get("costo_unitario", 0)) for x in fils_json_mod)
+                elif mod_obj.get("filamento_id"):
+                    f_orig = next((x for x in fils_inv if x["id"] == mod_obj["filamento_id"]), None)
+                    if f_orig:
+                        costo_fil_orig = gramos_mod * float(f_orig["costo_unitario"])
+
+                costo_fil_nuevo = gramos_mod * float(fil_ov_obj["costo_unitario"])
+                factor_merma = 1.0 + (float(config.get("porcentaje_merma", 10.0)) / 100.0)
+                if costo_fil_orig > 0:
+                    costo_unit_default = round(max(1.0, costo_unit_default + (costo_fil_nuevo - costo_fil_orig) * factor_merma), 2)
+                st.caption(f"🔄 Costo ajustado con {fil_ov_obj['nombre']}: **${costo_unit_default:.2f}** por pieza")
         else:
             nombre_final_mod = st.text_input("Nombre de la figura personalizada", value="Figura 3D", key="ped_pers_nom")
             cp_m1, cp_m2 = st.columns(2)
@@ -513,14 +567,20 @@ with tab_ped:
                 precio_unit_default = st.number_input("Precio de venta ($)", min_value=1.0, value=25.0, key="ped_pers_pre")
 
         if st.button("➕ Agregar figura a este pedido", key="btn_add_cart"):
+            nota_final = color_notas.strip()
+            if filamento_override_id and not nota_final:
+                nota_final = fil_ov_obj["nombre"]
             st.session_state["carrito_pedido"].append({
                 "catalogo_id": mod_obj["id"] if mod_obj else None,
                 "nombre": nombre_final_mod.strip(),
                 "cantidad": int(cantidad_ped),
+                "pagadas": 0,
                 "costo_unit": float(costo_unit_default),
                 "precio_unit": float(precio_unit_default),
-                "notas": color_notas.strip()
+                "filamento_override_id": filamento_override_id,
+                "notas": nota_final
             })
+
             if "modelo_preseleccionado" in st.session_state:
                 del st.session_state["modelo_preseleccionado"]
             st.rerun()
@@ -641,6 +701,16 @@ with tab_ped:
                     if items_p:
                         for it in items_p:
                             n_it = f" ({it['notas']})" if it.get("notas") else ""
+                            pag_it = int(it.get("pagadas", 0))
+                            cant_it = int(it["cantidad"])
+                            if pag_it >= cant_it:
+                                estado_it = " ✅"
+                            elif pag_it > 0:
+                                estado_it = f" *(Pagó {pag_it}, faltan {cant_it - pag_it})*"
+                            else:
+                                estado_it = ""
+                            st.markdown(f"• **{cant_it}x {it['nombre']}**{n_it}{estado_it}")
+
                             st.markdown(f"• **{it['cantidad']}x {it['nombre']}**{n_it}")
                     else:
                         notas_txt = f" ({p['color_notas']})" if p.get("color_notas") else ""
@@ -666,19 +736,90 @@ with tab_ped:
                         st.toast("📉 Se descontó el material y accesorios del inventario")
                     st.rerun()
 
+                                if deuda > 0:
+                    with st.expander("💳 Registrar pago parcial (por partida o monto)"):
+                        items_p_edit = p.get("items_json") or []
+                        if items_p_edit:
+                            st.caption("Marca cuántas piezas te acaba de pagar de cada artículo:")
+                            abono_partidas = 0.0
+                            nuevos_items = []
+                            for idx_it, it in enumerate(items_p_edit):
+                                cant_it = int(it["cantidad"])
+                                pag_prev = int(it.get("pagadas", 0))
+                                faltan_it = max(0, cant_it - pag_prev)
+                                item_copia = dict(it)
+
+                                if faltan_it > 0:
+                                    ci_p1, ci_p2 = st.columns([3, 1])
+                                    with ci_p1:
+                                        st.markdown(f"**{it['nombre']}** *(faltan {faltan_it} • ${float(it['precio_unit']):.0f} c/u)*")
+                                    with ci_p2:
+                                        paga_ahora = st.number_input(
+                                            "Paga",
+                                            min_value=0,
+                                            max_value=faltan_it,
+                                            value=0,
+                                            step=1,
+                                            key=f"paga_it_{p['id']}_{idx_it}",
+                                            label_visibility="collapsed"
+                                        )
+                                    abono_partidas += paga_ahora * float(it["precio_unit"])
+                                    item_copia["pagadas"] = pag_prev + paga_ahora
+                                nuevos_items.append(item_copia)
+
+                            if abono_partidas > 0:
+                                st.info(f"💰 Abono calculado: **${abono_partidas:.0f} MXN**")
+                                if st.button("💾 Guardar pago de partidas", key=f"save_parc_it_{p['id']}"):
+                                    nuevo_pagado = min(float(p["precio_total_pedido"]), float(p["monto_pagado"]) + abono_partidas)
+                                    nuevo_est_pago = "Pagado" if nuevo_pagado >= float(p["precio_total_pedido"]) else "Anticipo"
+                                    supabase.table("pedidos").update({
+                                        "monto_pagado": round(nuevo_pagado, 2),
+                                        "estatus_pago": nuevo_est_pago,
+                                        "items_json": nuevos_items
+                                    }).eq("id", p["id"]).execute()
+                                    st.rerun()
+
+                        st.markdown("---")
+                        abono_manual = st.number_input(
+                            "O ingresa un abono libre ($ MXN):",
+                            min_value=0.0,
+                            max_value=float(deuda),
+                            value=0.0,
+                            step=5.0,
+                            key=f"abono_man_{p['id']}"
+                        )
+                        if abono_manual > 0:
+                            if st.button(f"💵 Registrar abono de ${abono_manual:.0f}", key=f"save_abono_{p['id']}"):
+                                nuevo_pagado = min(float(p["precio_total_pedido"]), float(p["monto_pagado"]) + abono_manual)
+                                nuevo_est_pago = "Pagado" if nuevo_pagado >= float(p["precio_total_pedido"]) else "Anticipo"
+                                supabase.table("pedidos").update({
+                                    "monto_pagado": round(nuevo_pagado, 2),
+                                    "estatus_pago": nuevo_est_pago
+                                }).eq("id", p["id"]).execute()
+                                st.rerun()
+
                 cb1, cb2 = st.columns([2, 1])
                 with cb1:
                     if deuda > 0:
                         if st.button(f"💵 Marcar liquidado (+${deuda:.0f})", key=f"pay_{p['id']}"):
-                            supabase.table("pedidos").update({
+                            items_liq = []
+                            for it in (p.get("items_json") or []):
+                                it_c = dict(it)
+                                it_c["pagadas"] = int(it["cantidad"])
+                                items_liq.append(it_c)
+                            update_liq = {
                                 "monto_pagado": float(p["precio_total_pedido"]),
                                 "estatus_pago": "Pagado"
-                            }).eq("id", p["id"]).execute()
+                            }
+                            if items_liq:
+                                update_liq["items_json"] = items_liq
+                            supabase.table("pedidos").update(update_liq).eq("id", p["id"]).execute()
                             st.rerun()
                 with cb2:
                     if st.button("🗑️ Cancelar", key=f"del_ped_{p['id']}"):
                         supabase.table("pedidos").delete().eq("id", p["id"]).execute()
                         st.rerun()
+
 
 # ==========================================
 # PESTAÑA 4: MI DINERO, CORTE Y ZONA PAPÁ
