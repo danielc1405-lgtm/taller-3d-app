@@ -127,7 +127,7 @@ def _descontar_un_modelo(cat_id, cantidad_pedida, filamento_override_id=None):
             nueva_cant = max(0.0, float(fil["cantidad_actual"]) - gramos_usar)
             supabase.table("inventario").update({"cantidad_actual": nueva_cant}).eq("id", fil["id"]).execute()
         else:
-        filamentos_lista = modelo.get("filamentos_json") or []
+            filamentos_lista = modelo.get("filamentos_json") or []
         if filamentos_lista:
             for fil_item in filamentos_lista:
                 fil_id = fil_item.get("id")
@@ -514,7 +514,7 @@ with tab_ped:
         with c_p2:
             color_notas = st.text_input("Color / Notas (opcional)", key="ped_notas")
 
-                filamento_override_id = None
+            filamento_override_id = None
         if mod_obj:
             costo_unit_default = float(mod_obj["costo_total"])
             precio_unit_default = float(mod_obj["precio_venta"])
@@ -729,7 +729,7 @@ with tab_ped:
                         st.toast("📉 Se descontó el material y accesorios del inventario")
                     st.rerun()
 
-                                if deuda > 0:
+                if deuda > 0:
                     with st.expander("💳 Registrar pago parcial (por partida o monto)"):
                         items_p_edit = p.get("items_json") or []
                         if items_p_edit:
